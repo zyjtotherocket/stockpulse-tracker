@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StockPulse · 美股 &amp; 日股实时监控台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">SP</div>
+        <div>
+          <h1>StockPulse</h1>
+          <p class="subtitle">美股 &amp; 日股实盘同频追踪 · ±4% 异动分析 &amp; 前瞻预警推送</p>
+        </div>
+      </div>
+
+      <div class="topbar-status">
+        <div class="market-pill" id="pill-us">🇺🇸 美股: 加载中...</div>
+        <div class="market-pill" id="pill-jp">🇯🇵 日股: 加载中...</div>
+        <div class="daemon-pill" id="pill-daemon">
+          <span class="pulse-dot"></span>
+          <span id="daemon-text">后台运行中</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-secondary" id="btn-refresh-prices">↻ 刷新行情</button>
+        <button class="btn btn-secondary" id="btn-refresh-news">📰 扫描资讯</button>
+        <button class="btn btn-primary" id="btn-open-add">+ 添加股票</button>
+      </div>
+    </header>
+
+    <!-- Summary Strip -->
+    <section class="stats-grid">
+      <div class="stat-card">
+        <span class="stat-label">监控标的</span>
+        <strong class="stat-value" id="stat-total">-</strong>
+        <span class="stat-sub" id="stat-split">美股 - · 日股 -</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">持仓总浮盈亏</span>
+        <strong class="stat-value" id="stat-pnl">-</strong>
+        <span class="stat-sub" id="stat-pnl-sub">市值 - / 成本 -</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Telegram 推送</span>
+        <strong class="stat-value" id="stat-tg">-</strong>
+        <span class="stat-sub" id="stat-last-sync">上次同步: -</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">资讯筛选 / 异动阈值</span>
+        <strong class="stat-value" id="stat-llm">-</strong>
+        <span class="stat-sub" id="stat-news-sync">阈值 ±3.0% · 上次扫讯: -</span>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="watchlist">📈 实时自选股</button>
+      <button class="tab" data-tab="news">🔥 高权重资讯 &amp; 传闻</button>
+      <button class="tab" data-tab="alerts">🔔 推送记录</button>
+      <button class="tab" data-tab="settings">⚙️ 系统设置</button>
+    </nav>
+
+    <!-- TAB 1: WATCHLIST -->
+    <main class="tab-panel active" id="panel-watchlist">
+      <div class="panel-toolbar">
+        <div class="chip-group" id="market-filter">
+          <button class="chip active" data-mkt="ALL">全部市场</button>
+          <button class="chip" data-mkt="US">🇺🇸 美股 (US)</button>
+          <button class="chip" data-mkt="JP">🇯🇵 日股 (JP)</button>
+        </div>
+        <div class="toolbar-hint">日股支持直接输入 4 位代码（如 <code>7203</code> 会自动转为 <code>7203.T</code>）</div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="stock-table">
+          <thead>
+            <tr>
+              <th>代码 / 名称</th>
+              <th>市场</th>
+              <th class="num">最新价</th>
+              <th>5日走势</th>
+              <th class="num">日涨跌幅</th>
+              <th class="num">持仓 / 成本</th>
+              <th class="num">浮盈亏</th>
+              <th>异动进度 (±阈值)</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody id="watchlist-body">
+            <tr><td colspan="9" class="empty-row">正在拉取实时行情...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+
+    <!-- TAB 2: NEWS & RUMORS -->
+    <main class="tab-panel" id="panel-news">
+      <div class="panel-toolbar">
+        <div class="chip-group" id="news-filter">
+          <button class="chip active" data-pushed="false">全部抓取（含已过滤对照）</button>
+          <button class="chip" data-pushed="true">仅高权重已推送</button>
+        </div>
+        <div class="toolbar-right" style="display:flex;gap:8px;align-items:center">
+          <button class="btn btn-secondary btn-sm" id="btn-flush-digest">📬 立即发送待汇总速报</button>
+          <select id="news-symbol-select" class="input-select">
+            <option value="">全部标的</option>
+          </select>
+        </div>
+      </div>
+      <div id="news-list" class="feed-list">
+        <div class="empty-card">暂无抓取资讯，点击右上角「扫描资讯」或等待后台自动刷新。</div>
+      </div>
+    </main>
+
+    <!-- TAB 3: ALERTS -->
+    <main class="tab-panel" id="panel-alerts">
+      <div class="panel-toolbar">
+        <div class="toolbar-hint">展示所有股价 ±3% 异动推送、高权重消息推送及测试消息的送达状态</div>
+        <button class="btn btn-secondary btn-sm" id="btn-test-push-quick">📨 发送测试推送</button>
+      </div>
+      <div id="alerts-list" class="feed-list">
+        <div class="empty-card">暂无推送记录。</div>
+      </div>
+    </main>
+
+    <!-- TAB 4: SETTINGS -->
+    <main class="tab-panel" id="panel-settings">
+      <form id="settings-form" class="settings-grid">
+        <!-- Telegram Card -->
+        <section class="settings-card">
+          <h3>📨 Telegram 推送配置（推荐）</h3>
+          <p class="help-text">
+            1) 在 Telegram 搜索 <code>@BotFather</code> 发送 <code>/newbot</code> 创建机器人获取 Token；<br />
+            2) 打开你的机器人并发送 <code>/start</code>，再点击下方「自动获取 Chat ID」。
+          </p>
+          <div class="form-row">
+            <label>Bot Token</label>
+            <input type="password" id="set-tg-token" placeholder="例如 123456789:ABCdefGHI..." autocomplete="off" />
+          </div>
+          <div class="form-row">
+            <label>Chat ID</label>
+            <div class="input-inline">
+              <input type="text" id="set-tg-chat" placeholder="例如 987654321" />
+              <button type="button" class="btn btn-secondary" id="btn-detect-chat">自动获取 Chat ID</button>
+            </div>
+          </div>
+          <div class="form-actions-inline">
+            <button type="button" class="btn btn-primary" id="btn-test-notify">发送测试消息到 Telegram</button>
+          </div>
+
+          <hr class="divider" />
+          <h4>微信备用推送（可选）</h4>
+          <div class="form-row">
+            <label>企业微信群机器人 Webhook URL</label>
+            <input type="text" id="set-wecom" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+          </div>
+          <div class="form-row">
+            <label>PushPlus Token（微信个人号推送）</label>
+            <input type="password" id="set-pushplus" placeholder="可选，在 pushplus.plus 获取" autocomplete="off" />
+          </div>
+        </section>
+
+        <!-- Price & Refresh Card -->
+        <section class="settings-card">
+          <h3>⏱️ 行情监控与 ±4% 异动设置</h3>
+          <div class="form-row-3">
+            <div class="form-row">
+              <label>⚡ 实盘看盘刷新（秒，打开页面时）</label>
+              <input type="number" id="set-live-sec" min="2" max="15" value="3" />
+            </div>
+            <div class="form-row">
+              <label>后台轮询间隔（秒，≤120）</label>
+              <input type="number" id="set-price-sec" min="15" max="120" value="120" />
+            </div>
+            <div class="form-row">
+              <label>资讯扫描间隔（秒）</label>
+              <input type="number" id="set-news-sec" min="60" max="1800" value="180" />
+            </div>
+          </div>
+          <div class="form-row-2">
+            <div class="form-row">
+              <label>默认异动阈值（%，触发自动附带分析）</label>
+              <input type="number" id="set-threshold" min="0.5" max="50" step="0.1" value="4.0" />
+            </div>
+            <div class="form-row">
+              <label>阶梯再次提醒步长（%）</label>
+              <input type="number" id="set-step" min="0.5" max="50" step="0.5" value="4.0" />
+            </div>
+          </div>
+          <div class="checkbox-row">
+            <label><input type="checkbox" id="set-ext-hours" /> 美股包含盘前 / 盘后价格计算涨跌幅</label>
+          </div>
+          <div class="checkbox-row">
+            <label><input type="checkbox" id="set-market-only" /> 仅在交易时段内拉取行情（休市跳过）</label>
+          </div>
+        </section>
+
+        <!-- News Hybrid Filter Card -->
+        <section class="settings-card settings-wide">
+          <h3>🧠 新闻 / 传闻 / 深度分析 混合筛选引擎</h3>
+          <p class="help-text">
+            按<strong>直接影响股价程度 + 提前量</strong>自动调节推送频率（扫描频率不变）：<br />
+            🔴 <strong>高影响预警（≥82分且具备提前量）</strong>：SEC 8-K / 财报指引 / 并购 / 重大监管与大行评级 → <strong>立即实时推送</strong>；
+            🟡 <strong>中影响（70–81分）</strong>：真实消息但短期市值冲击有限 → <strong>定时打包汇总推送</strong>；
+            ⚪ <strong>低影响 / 滞后复盘（&lt;70分）</strong>：仅留档在面板，不打扰。
+          </p>
+          <div class="form-row-3">
+            <div class="form-row">
+              <label>大模型提供商</label>
+              <select id="set-llm-provider">
+                <option value="none">关闭（仅高质量本地规则）</option>
+                <option value="gemini">Google Gemini API</option>
+                <option value="openai">OpenAI 兼容（OpenAI / DeepSeek / OpenRouter）</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>模型名称</label>
+              <input type="text" id="set-llm-model" placeholder="gemini-3.5-flash-lite / gpt-4o-mini / deepseek-chat" />
+            </div>
+            <div class="form-row">
+              <label>API Key</label>
+              <input type="password" id="set-llm-key" placeholder="留空则使用纯规则模式" autocomplete="off" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>OpenAI 兼容 Base URL（仅选择 OpenAI 兼容时生效）</label>
+            <input type="text" id="set-llm-url" placeholder="https://api.openai.com/v1" />
+          </div>
+          <div class="form-row-3">
+            <div class="form-row">
+              <label>🔴 重磅即时推送门槛（0-100）</label>
+              <input type="number" id="set-news-imm" min="60" max="98" value="88" />
+            </div>
+            <div class="form-row">
+              <label>🟡 中权重汇总门槛（0-100）</label>
+              <input type="number" id="set-news-min" min="30" max="95" value="72" />
+            </div>
+            <div class="form-row">
+              <label>📬 中权重汇总间隔（分钟，默认240=4小时）</label>
+              <input type="number" id="set-news-digest" min="15" max="1440" value="240" />
+            </div>
+          </div>
+          <div class="form-row-2">
+            <div class="form-row">
+              <label>进入 AI 精筛的初筛门槛</label>
+              <input type="number" id="set-news-pre" min="20" max="85" value="45" />
+            </div>
+            <div class="form-row">
+              <label>资讯时效窗口（小时）</label>
+              <input type="number" id="set-news-age" min="1" max="72" value="12" />
+            </div>
+          </div>
+
+          <div class="settings-footer">
+            <button type="submit" class="btn btn-primary btn-lg">💾 保存全部设置</button>
+          </div>
+        </section>
+      </form>
+    </main>
+  </div>
+
+  <!-- Add Stock Modal -->
+  <div class="modal-backdrop hidden" id="add-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>添加监控股票</h3>
+        <button class="icon-btn" id="btn-close-modal">✕</button>
+      </div>
+      <form id="add-stock-form">
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>市场</label>
+            <select id="add-market">
+              <option value="US">🇺🇸 美股 (US)</option>
+              <option value="JP">🇯🇵 日股 (JP / 东证)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>股票代码</label>
+            <input type="text" id="add-symbol" placeholder="美股如 NVDA / 日股如 7203" required />
+          </div>
+        </div>
+        <div class="form-row">
+          <label>公司名称（可选，留空自动获取）</label>
+          <input type="text" id="add-name" placeholder="例如 NVIDIA / Toyota Motor" />
+        </div>
+        <div class="form-row">
+          <label>资讯抓取关键词（可选，逗号分隔，日股建议填日文名）</label>
+          <input type="text" id="add-keywords" placeholder="例如 トヨタ,Toyota,丰田" />
+        </div>
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>持仓股数（可选）</label>
+            <input type="number" id="add-shares" min="0" step="any" placeholder="例如 48" />
+          </div>
+          <div class="form-row">
+            <label>持仓成本价（可选）</label>
+            <input type="number" id="add-cost" min="0" step="any" placeholder="例如 83.31" />
+          </div>
+        </div>
+        <div class="form-row">
+          <label>自定义异动阈值 %（留空则使用全局默认 ±4%）</label>
+          <input type="number" id="add-threshold" min="0.5" max="50" step="0.1" placeholder="例如 4.0" />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-modal">取消</button>
+          <button type="submit" class="btn btn-primary">确认添加</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

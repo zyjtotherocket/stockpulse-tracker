@@ -1,0 +1,68 @@
+name: StockPulse Cloud Monitor
+
+on:
+  schedule:
+    # Private-repo free-tier friendly (~1,750 min/mo < 2,000 free limit):
+    # Mon-Fri JP + US trading & extended hours (00:00-06:59 UTC & 09:00-23:59 UTC) every 15 min
+    # + Sat 00:00-00:59 UTC (US Friday after-hours close)
+    # Tip: If using a PUBLIC repo (with PORTFOLIO_JSON stored in Secrets), you can change '*/15' to '*/5' for unlimited free 5-min runs!
+    - cron: '*/5 0-6,9-23 * * 1-5'
+    - cron: '*/5 0 * * 6'
+  workflow_dispatch:
+    inputs:
+      flush_digest:
+        description: '立即推送当前待汇总的中权重资讯速报'
+        required: false
+        default: 'false'
+        type: boolean
+
+concurrency:
+  group: stockpulse-cloud-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore tracker state (alert dedup & news history)
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: stockpulse-state-${{ github.run_id }}
+          restore-keys: |
+            stockpulse-state-
+
+      - name: Run price (±4% + rapid analysis) & leading news scan
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          PORTFOLIO_JSON: ${{ secrets.PORTFOLIO_JSON }}
+        run: |
+          if [ "${{ inputs.flush_digest }}" = "true" ]; then
+            python cloud_tick.py --flush-digest
+          else
+            python cloud_tick.py
+          fi
+
+      - name: Save updated tracker state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: stockpulse-state-${{ github.run_id }}

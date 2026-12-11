@@ -1,0 +1,37 @@
+{
+  "settings": {
+    "default_alert_threshold_pct": 4.0,
+    "alert_step_pct": 4.0,
+    "include_extended_hours": true,
+    "market_hours_only": false,
+    "news_immediate_score": 82,
+    "news_min_score": 70,
+    "news_prefilter_score": 30,
+    "news_digest_interval_minutes": 120,
+    "news_max_age_hours": 12,
+    "llm_provider": "gemini",
+    "llm_model": "gemini-3.5-flash-lite"
+  },
+  "watchlist": [
+    {
+      "symbol": "NVDA",
+      "market": "US",
+      "name": "NVIDIA",
+      "keywords": "Nvidia,Blackwell",
+      "threshold_pct": null,
+      "shares": null,
+      "avg_cost": null,
+      "enabled": true
+    },
+    {
+      "symbol": "7203.T",
+      "market": "JP",
+      "name": "Toyota Motor",
+      "keywords": "Toyota,トヨタ",
+      "threshold_pct": null,
+      "shares": null,
+      "avg_cost": null,
+      "enabled": true
+    }
+  ]
+}

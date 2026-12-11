@@ -1,0 +1,804 @@
+/* StockPulse Local Web Dashboard Controller */
+
+const state = {
+  dashboard: null,
+  marketFilter: "ALL",
+  newsPushedOnly: false,
+  newsSymbol: "",
+  activeTab: "watchlist",
+  lastPrices: {},
+  liveConnected: false,
+  eventSource: null,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+function showToast(msg, isError = false) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.style.borderColor = isError ? "#ef4444" : "#3b82f6";
+  el.classList.remove("hidden");
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
+}
+
+async function api(path, options = {}) {
+  const resp = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+function fmtTime(iso) {
+  if (!iso) return "-";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return iso;
+  }
+}
+
+function fmtDateTime(iso) {
+  if (!iso) return "-";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return iso;
+  }
+}
+
+function fmtPrice(val, currency) {
+  if (val === null || val === undefined) return "-";
+  const num = Number(val);
+  if (currency === "JPY") return `¥${num.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`;
+  return `$${num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function escHtml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// ---------------- Dashboard & Watchlist ----------------
+function applyDashboardData(data) {
+  state.dashboard = data;
+  renderHeader(data);
+  renderWatchlist(data);
+  populateNewsSymbolFilter(data.watchlist);
+}
+
+async function loadDashboard() {
+  try {
+    const data = await api("/api/dashboard");
+    applyDashboardData(data);
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+function startLiveStream() {
+  if (state.eventSource) return;
+  try {
+    const es = new EventSource("/api/stream/prices");
+    state.eventSource = es;
+
+    es.onopen = () => {
+      state.liveConnected = true;
+      if (state.dashboard) renderHeader(state.dashboard);
+    };
+
+    es.onmessage = (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        state.liveConnected = true;
+        applyDashboardData(data);
+      } catch (e) {
+        console.error("SSE parse error", e);
+      }
+    };
+
+    es.onerror = () => {
+      state.liveConnected = false;
+      if (state.dashboard) renderHeader(state.dashboard);
+    };
+  } catch (err) {
+    console.error("SSE init failed", err);
+  }
+}
+
+function stopLiveStream() {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+  state.liveConnected = false;
+  if (state.dashboard) renderHeader(state.dashboard);
+}
+
+function renderHeader(data) {
+  const { markets, scheduler, summary } = data;
+  const us = markets.US;
+  const jp = markets.JP;
+
+  const pillUs = $("#pill-us");
+  pillUs.textContent = `🇺🇸 美股: ${us.label} (${us.local_time.slice(11)})`;
+  pillUs.classList.toggle("open", !!us.is_open);
+
+  const pillJp = $("#pill-jp");
+  pillJp.textContent = `🇯🇵 日股: ${jp.label} (${jp.local_time.slice(11)})`;
+  pillJp.classList.toggle("open", !!jp.is_open);
+
+  const liveSec = scheduler.live_refresh_seconds || 3;
+  $("#daemon-text").textContent = state.liveConnected
+    ? `⚡ 实盘同频中 (${liveSec}s) · 后台 ${scheduler.price_refresh_seconds}s`
+    : scheduler.running
+    ? `后台运行中 · 每 ${scheduler.price_refresh_seconds}s 刷新`
+    : "后台已暂停";
+
+  $("#stat-total").textContent = `${summary.total_stocks} 只`;
+  $("#stat-split").textContent = `美股 ${summary.us_count} · 日股 ${summary.jp_count}`;
+
+  const pnlEl = $("#stat-pnl");
+  const pnlSub = $("#stat-pnl-sub");
+  const port = summary.portfolio_by_currency || {};
+  const currencies = Object.keys(port);
+  if (currencies.length) {
+    const primaryCur = port.USD ? "USD" : currencies[0];
+    const b = port[primaryCur];
+    const sign = b.pnl >= 0 ? "+" : "";
+    const curSym = primaryCur === "JPY" ? "¥" : "$";
+    pnlEl.textContent = `${primaryCur} ${sign}${curSym}${Number(b.pnl).toLocaleString("en-US", { minimumFractionDigits: primaryCur === "JPY" ? 0 : 2, maximumFractionDigits: primaryCur === "JPY" ? 0 : 2 })} (${sign}${Number(b.pnl_pct).toFixed(2)}%)`;
+    pnlEl.style.color = b.pnl >= 0 ? "#34d399" : "#f87171";
+
+    const otherCurs = currencies.filter((c) => c !== primaryCur);
+    if (otherCurs.length) {
+      const parts = otherCurs.map((c) => {
+        const x = port[c];
+        const s = c === "JPY" ? "¥" : "$";
+        const sg = x.pnl >= 0 ? "+" : "";
+        const dec = c === "JPY" ? 0 : 2;
+        return `${c} ${sg}${s}${Number(x.pnl).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} (${sg}${Number(x.pnl_pct).toFixed(2)}%)`;
+      });
+      pnlSub.textContent = parts.join(" · ");
+    } else {
+      const s = primaryCur === "JPY" ? "¥" : "$";
+      pnlSub.textContent = `市值 ${s}${Number(b.value).toLocaleString("en-US", { maximumFractionDigits: 0 })} / 成本 ${s}${Number(b.cost).toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+    }
+  } else {
+    pnlEl.textContent = "未录入持仓";
+    pnlEl.style.color = "#8ea0bc";
+    pnlSub.textContent = "可为标的填写股数和成本自动算盈亏";
+  }
+
+  $("#stat-tg").textContent = summary.telegram_configured ? "✅ 已配置" : "⚠️ 未配置";
+  $("#stat-tg").style.color = summary.telegram_configured ? "#34d399" : "#fbbf24";
+  $("#stat-last-sync").textContent = `上次行情同步: ${fmtTime(scheduler.last_price_refresh)}`;
+
+  $("#stat-llm").textContent = summary.llm_active ? `🤖 混合 AI (${summary.llm_provider})` : "📐 高精度规则";
+  $("#stat-news-sync").textContent = `阈值 ±${Number(summary.alert_threshold_pct).toFixed(1)}% · 扫讯: ${fmtTime(scheduler.last_news_refresh)}`;
+}
+
+function renderSparklineSvg(symbol, points, change5dPct, currency) {
+  if (!Array.isArray(points) || points.length < 2) {
+    return `<span style="color:#64748b;font-size:12px">加载走势...</span>`;
+  }
+  const w = 114;
+  const h = 32;
+  const padY = 3;
+  const minVal = Math.min(...points);
+  const maxVal = Math.max(...points);
+  const span = maxVal - minVal || 1;
+
+  const coords = points.map((v, idx) => {
+    const x = (idx / (points.length - 1)) * w;
+    const y = padY + ((maxVal - v) / span) * (h - padY * 2);
+    return [x, y];
+  });
+
+  const linePoints = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const areaPoints = `0,${h} ${linePoints} ${w},${h}`;
+  const startY = coords[0][1].toFixed(1);
+  const [endX, endY] = coords[coords.length - 1];
+
+  const isUp = (change5dPct ?? (points[points.length - 1] - points[0])) >= 0;
+  const stroke = isUp ? "#10b981" : "#ef4444";
+  const gradId = `sg-${symbol.replace(/[^a-zA-Z0-9]/g, "")}`;
+  const pctText =
+    change5dPct != null ? `5日 ${change5dPct > 0 ? "+" : ""}${Number(change5dPct).toFixed(2)}%` : "5日";
+  const tip = `5日区间: ${fmtPrice(minVal, currency)} ~ ${fmtPrice(maxVal, currency)} (${pctText})`;
+
+  return `
+    <div class="spark-wrap" title="${escHtml(tip)}">
+      <svg class="spark-svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+        <defs>
+          <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${stroke}" stop-opacity="0.28" />
+            <stop offset="100%" stop-color="${stroke}" stop-opacity="0.0" />
+          </linearGradient>
+        </defs>
+        <line x1="0" y1="${startY}" x2="${w}" y2="${startY}" stroke="#475569" stroke-width="0.8" stroke-dasharray="2,2" opacity="0.55" />
+        <polygon points="${areaPoints}" fill="url(#${gradId})" />
+        <polyline fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${linePoints}" />
+        <circle cx="${endX.toFixed(1)}" cy="${endY.toFixed(1)}" r="2.6" fill="${stroke}" />
+      </svg>
+      <div class="spark-meta" style="color:${stroke}">${pctText}</div>
+    </div>
+  `;
+}
+
+function renderWatchlist(data) {
+  const tbody = $("#watchlist-body");
+  const defaultThr = Number(data.summary.alert_threshold_pct || 4.0);
+  const items = data.watchlist.filter(
+    (s) => state.marketFilter === "ALL" || s.market === state.marketFilter
+  );
+
+  if (!items.length) {
+    tbody.innerHTML = `<tr><td colspan="9" class="empty-row">当前市场下暂无自选股，点击右上角「+ 添加股票」开始监控。</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = items
+    .map((s) => {
+      const currency = s.currency || (s.market === "JP" ? "JPY" : "USD");
+      const pct = s.change_pct !== null && s.change_pct !== undefined ? Number(s.change_pct) : null;
+      const thr = s.threshold_pct !== null && s.threshold_pct !== undefined ? Number(s.threshold_pct) : defaultThr;
+
+      let pctClass = "pct-flat";
+      let pctText = "-";
+      if (pct !== null) {
+        pctClass = pct > 0 ? "pct-up" : pct < 0 ? "pct-down" : "pct-flat";
+        pctText = `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
+      }
+
+      const ratio = pct !== null ? Math.min(100, (Math.abs(pct) / thr) * 100) : 0;
+      const breached = pct !== null && Math.abs(pct) >= thr;
+      const barColor = breached
+        ? pct > 0 ? "#10b981" : "#ef4444"
+        : "#3b82f6";
+
+      const hasPos = s.shares != null && s.avg_cost != null;
+      const posCell = hasPos
+        ? `<div><strong>${Number(s.shares).toLocaleString("en-US")} 股</strong></div><div class="sym-name">成本 ${fmtPrice(s.avg_cost, currency)}</div>`
+        : `<span style="color:#8ea0bc;font-size:12px">仅观察</span>`;
+
+      let pnlCell = `<span style="color:#8ea0bc">-</span>`;
+      if (s.unrealized_pnl != null && s.unrealized_pnl_pct != null) {
+        const pVal = Number(s.unrealized_pnl);
+        const pPct = Number(s.unrealized_pnl_pct);
+        const pSign = pVal >= 0 ? "+" : "";
+        const pColor = pVal >= 0 ? "#34d399" : "#f87171";
+        const curSym = currency === "JPY" ? "¥" : "$";
+        pnlCell = `
+          <div style="color:${pColor};font-weight:700">${pSign}${curSym}${pVal.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+          <div class="sym-name" style="color:${pColor}">${pSign}${pPct.toFixed(2)}%</div>
+        `;
+      }
+
+      const prevPrice = state.lastPrices[s.symbol];
+      let flashClass = "";
+      if (s.price != null && prevPrice != null && Number(s.price) !== Number(prevPrice)) {
+        flashClass = Number(s.price) > Number(prevPrice) ? "flash-up" : "flash-down";
+      }
+      if (s.price != null) {
+        state.lastPrices[s.symbol] = Number(s.price);
+      }
+
+      return `
+        <tr>
+          <td>
+            <div class="sym-main">${escHtml(s.symbol)}</div>
+            <div class="sym-name">${escHtml(s.name || "待同步名称")}</div>
+          </td>
+          <td>
+            <span class="badge ${s.market === "US" ? "badge-us" : "badge-jp"}">
+              ${s.market === "US" ? "🇺🇸 美股" : "🇯🇵 日股"}
+            </span>
+          </td>
+          <td class="num">
+            <strong class="price-cell ${flashClass}">${fmtPrice(s.price, currency)}</strong>
+            <div class="sym-name">${fmtTime(s.quote_updated_at)}</div>
+          </td>
+          <td>${renderSparklineSvg(s.symbol, s.sparkline_5d, s.change_5d_pct, currency)}</td>
+          <td class="num"><span class="pct-pill ${pctClass}">${pctText}</span></td>
+          <td class="num">${posCell}</td>
+          <td class="num">${pnlCell}</td>
+          <td>
+            <div class="meter-wrap">
+              <div class="meter-bar">
+                <div class="meter-fill" style="width:${ratio.toFixed(0)}%;background:${barColor}"></div>
+              </div>
+              <div class="meter-label">
+                ${breached ? "🔔 已突破" : "阈值"} ±${thr.toFixed(1)}%
+              </div>
+            </div>
+          </td>
+          <td class="num">
+            <button class="btn btn-secondary btn-sm" onclick="quickAnalyze('${escHtml(s.symbol)}')">速诊</button>
+            <button class="btn btn-secondary btn-sm" onclick="editPosition('${escHtml(s.symbol)}', ${s.shares ?? "''"}, ${s.avg_cost ?? "''"})">持仓</button>
+            <button class="btn btn-secondary btn-sm" onclick="editThreshold('${escHtml(s.symbol)}', ${thr})">阈值</button>
+            <button class="btn btn-danger btn-sm" onclick="removeStock('${escHtml(s.symbol)}')">删除</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function populateNewsSymbolFilter(watchlist) {
+  const sel = $("#news-symbol-select");
+  const cur = sel.value;
+  sel.innerHTML =
+    `<option value="">全部标的</option>` +
+    watchlist.map((w) => `<option value="${escHtml(w.symbol)}">${escHtml(w.symbol)} (${escHtml(w.name || w.market)})</option>`).join("");
+  sel.value = cur;
+}
+
+window.quickAnalyze = async function (symbol) {
+  showToast(`🔍 正在结合大盘/汇率与最新资讯快速分析 ${symbol}...`);
+  try {
+    const res = await api(`/api/watchlist/${encodeURIComponent(symbol)}/analyze?push_telegram=true`, {
+      method: "POST",
+    });
+    const a = res.analysis || {};
+    const msg = `[${symbol} · ${a.driver_tag || "快速分析"}]\n主因：${a.cause || "-"}\n性质：${a.nature || "-"}\n观察：${a.watch_point || "-"}`;
+    showToast(res.delivery?.ok ? `✅ ${symbol} 快速分析已同步推送到 Telegram` : `${symbol} 分析完成`);
+    alert(msg);
+    loadDashboard();
+    if (state.activeTab === "alerts") loadAlerts();
+  } catch (err) {
+    showToast(`分析失败: ${err.message}`, true);
+  }
+};
+
+window.editPosition = async function (symbol, curShares, curCost) {
+  const sRaw = prompt(`设置 ${symbol} 的持仓股数（留空清除持仓记录）：`, curShares === "" ? "" : String(curShares));
+  if (sRaw === null) return;
+  try {
+    if (sRaw.trim() === "") {
+      await api(`/api/watchlist/${encodeURIComponent(symbol)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ clear_position: true }),
+      });
+      showToast(`已清除 ${symbol} 的持仓信息`);
+      loadDashboard();
+      return;
+    }
+    const cRaw = prompt(`设置 ${symbol} 的持仓成本价：`, curCost === "" ? "" : String(curCost));
+    if (cRaw === null) return;
+    const shares = parseFloat(sRaw);
+    const avg_cost = parseFloat(cRaw);
+    if (isNaN(shares) || isNaN(avg_cost) || shares < 0 || avg_cost < 0) {
+      showToast("请输入有效的非负数字", true);
+      return;
+    }
+    await api(`/api/watchlist/${encodeURIComponent(symbol)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ shares, avg_cost }),
+    });
+    showToast(`已更新 ${symbol} 持仓：${shares} 股 @ ${avg_cost}`);
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+};
+
+window.editThreshold = async function (symbol, currentThr) {
+  const input = prompt(`设置 ${symbol} 的涨跌幅异动提醒阈值 (%)，留空则恢复全局默认：`, String(currentThr));
+  if (input === null) return;
+  try {
+    if (input.trim() === "") {
+      await api(`/api/watchlist/${encodeURIComponent(symbol)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ clear_threshold: true }),
+      });
+    } else {
+      const val = parseFloat(input);
+      if (isNaN(val) || val < 0.5 || val > 50) {
+        showToast("阈值需在 0.5 ~ 50 之间", true);
+        return;
+      }
+      await api(`/api/watchlist/${encodeURIComponent(symbol)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ threshold_pct: val }),
+      });
+    }
+    showToast(`已更新 ${symbol} 的异动阈值`);
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+};
+
+window.removeStock = async function (symbol) {
+  if (!confirm(`确认从监控列表移除 ${symbol} 吗？`)) return;
+  try {
+    await api(`/api/watchlist/${encodeURIComponent(symbol)}`, { method: "DELETE" });
+    showToast(`已移除 ${symbol}`);
+    loadDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+};
+
+// ---------------- News & Rumors ----------------
+async function loadNews() {
+  const params = new URLSearchParams({
+    pushed_only: String(state.newsPushedOnly),
+    limit: "80",
+  });
+  if (state.newsSymbol) params.set("symbol", state.newsSymbol);
+
+  try {
+    const { items } = await api(`/api/news?${params.toString()}`);
+    const container = $("#news-list");
+    if (!items.length) {
+      container.innerHTML = `<div class="empty-card">暂无匹配资讯，点击右上角「📰 扫描资讯」立即抓取最新美股/日股消息与传闻。</div>`;
+      return;
+    }
+
+    container.innerHTML = items
+      .map((n) => {
+        const sentBadge =
+          n.sentiment === "利好" ? "badge-up" : n.sentiment === "利空" ? "badge-down" : "badge-flat";
+        const catBadge =
+          n.category === "确切消息"
+            ? "badge-warn"
+            : n.category === "重大传闻"
+            ? "badge-purple"
+            : n.category === "深度分析"
+            ? "badge-us"
+            : "badge-flat";
+        const scoreColor = n.final_score >= 82 ? "#34d399" : n.final_score >= 70 ? "#fbbf24" : "#8ea0bc";
+        const impactLabel = n.price_impact ? `股价影响:${n.price_impact}` : "";
+        let timeBadge = "";
+        if (n.timeliness_type === "前瞻预警") {
+          timeBadge = `<span class="badge badge-purple">🔮 前瞻预警</span>`;
+        } else if (n.timeliness_type === "实时突发") {
+          timeBadge = `<span class="badge badge-warn">⚡ 实时突发</span>`;
+        } else if (n.timeliness_type === "滞后复盘") {
+          timeBadge = `<span class="badge badge-down">⏪ 滞后复盘</span>`;
+        }
+        let pushBadge = `<span class="badge badge-flat">仅留档未推</span>`;
+        if (n.push_mode === "immediate" || (n.pushed && n.push_mode !== "digest_sent")) {
+          pushBadge = `<span class="badge badge-up">🚨 预警即时已推</span>`;
+        } else if (n.push_mode === "digest_pending") {
+          pushBadge = `<span class="badge badge-warn">📦 已入汇总队列</span>`;
+        } else if (n.push_mode === "digest_sent") {
+          pushBadge = `<span class="badge badge-up">📬 汇总已推送</span>`;
+        }
+
+        return `
+          <article class="feed-card ${n.pushed || n.push_mode === "digest_pending" ? "pushed" : "muted"}">
+            <div class="feed-head">
+              <div class="feed-tags">
+                <span class="badge badge-us">${escHtml(n.symbol)}</span>
+                ${timeBadge}
+                <span class="badge ${catBadge}">${escHtml(n.category)}</span>
+                <span class="badge ${sentBadge}">${escHtml(n.sentiment)}</span>
+                <span class="badge badge-flat" style="color:${scoreColor}">权重 ${n.final_score}${impactLabel ? " · " + escHtml(impactLabel) : ""}</span>
+                ${n.used_llm ? `<span class="badge badge-purple">🤖 AI精筛</span>` : ""}
+                ${pushBadge}
+              </div>
+              <div class="feed-meta">${escHtml(n.source)} · ${fmtDateTime(n.published_at || n.fetched_at)}</div>
+            </div>
+            <h4 class="feed-title">
+              <a href="${escHtml(n.url)}" target="_blank" rel="noopener noreferrer">${escHtml(n.title)} ↗</a>
+            </h4>
+            ${n.ai_summary ? `<div class="feed-summary"><strong>AI 摘要：</strong>${escHtml(n.ai_summary)}</div>` : ""}
+            <div class="feed-reason">筛选依据：${escHtml(n.filter_reason || "规则评估")}</div>
+          </article>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    showToast(`加载资讯失败: ${err.message}`, true);
+  }
+}
+
+// ---------------- Alerts History ----------------
+async function loadAlerts() {
+  try {
+    const { items } = await api("/api/alerts?limit=80");
+    const container = $("#alerts-list");
+    if (!items.length) {
+      container.innerHTML = `<div class="empty-card">暂无推送记录。当股价突破 ±3% 或捕获到高权重消息时将自动记录并推送。</div>`;
+      return;
+    }
+
+    container.innerHTML = items
+      .map((a) => {
+        const typeLabel =
+          a.alert_type === "PRICE"
+            ? "股价异动"
+            : a.alert_type === "NEWS"
+            ? "重磅即时资讯"
+            : a.alert_type === "DIGEST"
+            ? "定时精选速报"
+            : "系统测试";
+        const plainBody = String(a.message || "")
+          .replace(/<[^>]+>/g, "")
+          .split("\n")
+          .slice(1)
+          .join("\n")
+          .trim();
+        return `
+          <article class="feed-card ${a.delivered ? "pushed" : ""}">
+            <div class="feed-head">
+              <div class="feed-tags">
+                <span class="badge badge-us">${escHtml(a.symbol)}</span>
+                <span class="badge badge-warn">${typeLabel}</span>
+                <span class="badge ${a.delivered ? "badge-up" : "badge-down"}">
+                  ${a.delivered ? "✓ 推送成功" : "✗ 未送达"}
+                </span>
+              </div>
+              <div class="feed-meta">${fmtDateTime(a.created_at)}</div>
+            </div>
+            <h4 class="feed-title">${escHtml(a.title)}</h4>
+            ${plainBody ? `<div class="feed-summary" style="white-space:pre-line">${escHtml(plainBody)}</div>` : ""}
+            <div class="feed-reason">送达回执：${escHtml(a.delivery_detail || "-")}</div>
+          </article>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    showToast(`加载推送记录失败: ${err.message}`, true);
+  }
+}
+
+// ---------------- Settings ----------------
+async function loadSettings() {
+  try {
+    const s = await api("/api/settings");
+    $("#set-tg-token").value = s.telegram_bot_token || "";
+    $("#set-tg-chat").value = s.telegram_chat_id || "";
+    $("#set-wecom").value = s.wecom_webhook_url || "";
+    $("#set-pushplus").value = s.pushplus_token || "";
+
+    $("#set-live-sec").value = s.live_refresh_seconds ?? 3;
+    $("#set-price-sec").value = s.price_refresh_seconds;
+    $("#set-news-sec").value = s.news_refresh_seconds;
+    $("#set-threshold").value = s.default_alert_threshold_pct;
+    $("#set-step").value = s.alert_step_pct;
+    $("#set-ext-hours").checked = !!s.include_extended_hours;
+    $("#set-market-only").checked = !!s.market_hours_only;
+
+    $("#set-llm-provider").value = s.llm_provider || "none";
+    $("#set-llm-model").value = s.llm_model || "gemini-3.5-flash-lite";
+    $("#set-llm-key").value = s.llm_api_key || "";
+    $("#set-llm-url").value = s.llm_base_url || "https://api.openai.com/v1";
+    $("#set-news-imm").value = s.news_immediate_score ?? 82;
+    $("#set-news-min").value = s.news_min_score;
+    $("#set-news-digest").value = s.news_digest_interval_minutes ?? 120;
+    $("#set-news-pre").value = s.news_prefilter_score;
+    $("#set-news-age").value = s.news_max_age_hours;
+  } catch (err) {
+    showToast(`加载设置失败: ${err.message}`, true);
+  }
+}
+
+async function saveSettings(e) {
+  e.preventDefault();
+  const payload = {
+    telegram_bot_token: $("#set-tg-token").value.trim(),
+    telegram_chat_id: $("#set-tg-chat").value.trim(),
+    wecom_webhook_url: $("#set-wecom").value.trim(),
+    pushplus_token: $("#set-pushplus").value.trim(),
+    live_refresh_seconds: parseInt($("#set-live-sec").value, 10) || 3,
+    price_refresh_seconds: parseInt($("#set-price-sec").value, 10) || 120,
+    news_refresh_seconds: parseInt($("#set-news-sec").value, 10) || 180,
+    default_alert_threshold_pct: parseFloat($("#set-threshold").value) || 4.0,
+    alert_step_pct: parseFloat($("#set-step").value) || 4.0,
+    include_extended_hours: $("#set-ext-hours").checked,
+    market_hours_only: $("#set-market-only").checked,
+    llm_provider: $("#set-llm-provider").value,
+    llm_model: $("#set-llm-model").value.trim(),
+    llm_api_key: $("#set-llm-key").value.trim(),
+    llm_base_url: $("#set-llm-url").value.trim(),
+    news_immediate_score: parseInt($("#set-news-imm").value, 10) || 88,
+    news_min_score: parseInt($("#set-news-min").value, 10) || 72,
+    news_digest_interval_minutes: parseInt($("#set-news-digest").value, 10) || 240,
+    news_prefilter_score: parseInt($("#set-news-pre").value, 10) || 45,
+    news_max_age_hours: parseInt($("#set-news-age").value, 10) || 12,
+  };
+
+  try {
+    await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
+    showToast("✅ 设置已保存，后台监控已实时生效！");
+    loadDashboard();
+  } catch (err) {
+    showToast(`保存失败: ${err.message}`, true);
+  }
+}
+
+async function sendTestPush() {
+  showToast("正在发送测试推送...");
+  try {
+    const res = await api("/api/notify/test", { method: "POST" });
+    showToast(res.detail, !res.ok);
+    if (state.activeTab === "alerts") loadAlerts();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+// ---------------- Wire Up Events ----------------
+function initEvents() {
+  // Tabs
+  $$(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $$(".tab").forEach((b) => b.classList.remove("active"));
+      $$(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      const tab = btn.dataset.tab;
+      state.activeTab = tab;
+      $(`#panel-${tab}`).classList.add("active");
+      if (tab === "news") loadNews();
+      if (tab === "alerts") loadAlerts();
+      if (tab === "settings") loadSettings();
+    });
+  });
+
+  // Market filter chips
+  $$("#market-filter .chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      $$("#market-filter .chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      state.marketFilter = chip.dataset.mkt;
+      if (state.dashboard) renderWatchlist(state.dashboard);
+    });
+  });
+
+  // News filters
+  $$("#news-filter .chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      $$("#news-filter .chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      state.newsPushedOnly = chip.dataset.pushed === "true";
+      loadNews();
+    });
+  });
+
+  $("#news-symbol-select").addEventListener("change", (e) => {
+    state.newsSymbol = e.target.value;
+    loadNews();
+  });
+
+  $("#btn-flush-digest").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/news/flush-digest", { method: "POST" });
+      if (res.digest_items_sent > 0) {
+        showToast(`📬 已打包推送 ${res.digest_items_sent} 条中权重资讯到 Telegram`);
+        loadNews();
+      } else {
+        showToast("当前汇总队列为空，暂无待推送的中权重资讯");
+      }
+    } catch (err) {
+      showToast(`发送汇总失败: ${err.message}`, true);
+    }
+  });
+
+  // Manual refreshes
+  $("#btn-refresh-prices").addEventListener("click", async () => {
+    const btn = $("#btn-refresh-prices");
+    btn.disabled = true;
+    btn.textContent = "↻ 刷新中...";
+    try {
+      const res = await api("/api/refresh/prices", { method: "POST" });
+      showToast(`已更新 ${res.updated} 只股票行情，触发 ${res.alerts_sent} 条异动提醒`);
+      await loadDashboard();
+    } catch (err) {
+      showToast(`刷新失败: ${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "↻ 刷新行情";
+    }
+  });
+
+  $("#btn-refresh-news").addEventListener("click", async () => {
+    const btn = $("#btn-refresh-news");
+    btn.disabled = true;
+    btn.textContent = "📰 扫描中...";
+    try {
+      const res = await api("/api/refresh/news", { method: "POST" });
+      showToast(`扫描 ${res.scanned} 条资讯，新增 ${res.new_items} 条，高权重推送 ${res.pushed} 条`);
+      await loadDashboard();
+      if (state.activeTab === "news") await loadNews();
+    } catch (err) {
+      showToast(`扫描失败: ${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "📰 扫描资讯";
+    }
+  });
+
+  // Modal
+  const modal = $("#add-modal");
+  const closeModal = () => modal.classList.add("hidden");
+  $("#btn-open-add").addEventListener("click", () => modal.classList.remove("hidden"));
+  $("#btn-close-modal").addEventListener("click", closeModal);
+  $("#btn-cancel-modal").addEventListener("click", closeModal);
+
+  $("#add-stock-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const thrRaw = $("#add-threshold").value.trim();
+    const sharesRaw = $("#add-shares").value.trim();
+    const costRaw = $("#add-cost").value.trim();
+    const payload = {
+      market: $("#add-market").value,
+      symbol: $("#add-symbol").value.trim(),
+      name: $("#add-name").value.trim(),
+      keywords: $("#add-keywords").value.trim(),
+      threshold_pct: thrRaw ? parseFloat(thrRaw) : null,
+      shares: sharesRaw ? parseFloat(sharesRaw) : null,
+      avg_cost: costRaw ? parseFloat(costRaw) : null,
+    };
+    try {
+      const res = await api("/api/watchlist", { method: "POST", body: JSON.stringify(payload) });
+      showToast(`已添加 ${res.stock.symbol} 到监控列表`);
+      $("#add-stock-form").reset();
+      closeModal();
+      loadDashboard();
+    } catch (err) {
+      showToast(`添加失败: ${err.message}`, true);
+    }
+  });
+
+  // Settings form & Telegram helper
+  $("#settings-form").addEventListener("submit", saveSettings);
+  $("#btn-test-notify").addEventListener("click", sendTestPush);
+  $("#btn-test-push-quick").addEventListener("click", sendTestPush);
+
+  $("#btn-detect-chat").addEventListener("click", async () => {
+    const token = $("#set-tg-token").value.trim();
+    showToast("正在读取机器人最近消息...");
+    try {
+      const res = await api("/api/telegram/detect-chat", {
+        method: "POST",
+        body: JSON.stringify({ bot_token: token }),
+      });
+      if (res.ok && res.chat_id) {
+        $("#set-tg-chat").value = res.chat_id;
+        showToast(res.detail);
+        loadDashboard();
+      } else {
+        showToast(res.detail, true);
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+}
+
+// ---------------- Boot ----------------
+initEvents();
+loadDashboard();
+startLiveStream();
+
+// Automatically pause high-frequency live stream when tab is hidden; resume immediately on focus
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    startLiveStream();
+  } else {
+    stopLiveStream();
+  }
+});
+window.addEventListener("beforeunload", stopLiveStream);
+
+// Keep news & alerts tabs refreshed every 15 seconds (prices stream live via SSE every 3s)
+setInterval(() => {
+  if (!state.liveConnected) loadDashboard();
+  if (state.activeTab === "news") loadNews();
+  if (state.activeTab === "alerts") loadAlerts();
+}, 15000);
