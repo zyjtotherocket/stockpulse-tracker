@@ -46,10 +46,10 @@ TELEGRAM_MAX_CHARS = 3900
 
 DEFAULT_MODEL_CANDIDATES = [
     "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
-    "gemini-flash-latest",
+    "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-3.5-flash",
 ]
 
 DAILY_THEMES = [
@@ -93,17 +93,25 @@ def load_config() -> Dict[str, str]:
         except Exception:
             pass
 
-    def pick(env_key: str, db_key: str, default: str = "") -> str:
-        for val in (os.getenv(env_key, ""), env_file.get(env_key, ""), db_rows.get(db_key, "")):
+    def pick_multi(env_keys: Tuple[str, ...], db_key: str, default: str = "") -> str:
+        for ek in env_keys:
+            val = os.getenv(ek, "")
             if val and val.strip():
                 return val.strip()
+        for ek in env_keys:
+            val = env_file.get(ek, "")
+            if val and val.strip():
+                return val.strip()
+        val = db_rows.get(db_key, "")
+        if val and val.strip():
+            return val.strip()
         return default
 
     return {
-        "telegram_bot_token": pick("TELEGRAM_BOT_TOKEN", "telegram_bot_token"),
-        "telegram_chat_id": pick("TELEGRAM_CHAT_ID", "telegram_chat_id"),
-        "llm_api_key": pick("LLM_API_KEY", "llm_api_key"),
-        "llm_model": pick("JAPANESE_LLM_MODEL", "llm_model", ""),
+        "telegram_bot_token": pick_multi(("JAPANESE_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN"), "telegram_bot_token"),
+        "telegram_chat_id": pick_multi(("JAPANESE_TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID"), "telegram_chat_id"),
+        "llm_api_key": pick_multi(("LLM_API_KEY",), "llm_api_key"),
+        "llm_model": pick_multi(("JAPANESE_LLM_MODEL",), "llm_model", ""),
     }
 
 
@@ -235,7 +243,7 @@ def call_gemini(api_key: str, prompt: str, preferred_model: str = "") -> Tuple[D
                 },
             }
         ).encode("utf-8")
-        for retry in range(3):
+        for retry in range(2):
             req = urllib.request.Request(
                 url,
                 data=body,
@@ -243,8 +251,9 @@ def call_gemini(api_key: str, prompt: str, preferred_model: str = "") -> Tuple[D
                 method="POST",
             )
             try:
-                logger.info("Calling Gemini model: %s (attempt %d/3)", model, retry + 1)
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                logger.info("Calling Gemini model: %s (attempt %d/2)", model, retry + 1)
+                req_timeout = 45 if "lite" in model else 75
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 text = data["candidates"][0]["content"]["parts"][0]["text"]
                 parsed = _extract_json(text)
@@ -252,8 +261,8 @@ def call_gemini(api_key: str, prompt: str, preferred_model: str = "") -> Tuple[D
             except urllib.error.HTTPError as exc:
                 err_body = exc.read().decode("utf-8", errors="replace")[:240].replace(api_key, "***")
                 last_err = f"{model} HTTP {exc.code}: {err_body}"
-                if exc.code in {429, 500, 502, 503, 504} and retry < 2:
-                    wait_s = 5 * (retry + 1)
+                if exc.code in {429, 500, 502, 503, 504} and retry < 1:
+                    wait_s = 4
                     logger.warning("Model %s transient HTTP %s; retrying in %ds...", model, exc.code, wait_s)
                     time.sleep(wait_s)
                     continue
@@ -261,8 +270,8 @@ def call_gemini(api_key: str, prompt: str, preferred_model: str = "") -> Tuple[D
                 break
             except Exception as exc:
                 last_err = f"{model} error: {str(exc).replace(api_key, '***')}"
-                if retry < 2:
-                    wait_s = 5 * (retry + 1)
+                if retry < 1:
+                    wait_s = 4
                     logger.warning("Model %s transient error; retrying in %ds...", model, wait_s)
                     time.sleep(wait_s)
                     continue
