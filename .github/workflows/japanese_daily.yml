@@ -1,0 +1,57 @@
+name: Daily Japanese Workplace Learner
+
+on:
+  schedule:
+    # 每天 UTC 23:00 = 日本时间 (Asia/Tokyo, UTC+9) 早上 8:00
+    - cron: '0 23 * * *'
+  workflow_dispatch:
+    inputs:
+      force_send:
+        description: '即使今日（JST）已推送过，也强制再生成并推送一次'
+        required: false
+        default: 'true'
+        type: boolean
+
+concurrency:
+  group: daily-japanese-work-learner
+  cancel-in-progress: false
+
+jobs:
+  daily-study:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore learned vocabulary history
+        uses: actions/cache/restore@v4
+        with:
+          path: data/japanese_history.json
+          key: japanese-learner-history-${{ github.run_id }}
+          restore-keys: |
+            japanese-learner-history-
+
+      - name: Generate & push 20 N2/N1 words + 5 sentences to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_send }}" = "true" ]; then
+            python japanese_cloud.py --force
+          else
+            python japanese_cloud.py
+          fi
+
+      - name: Save updated vocabulary history
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/japanese_history.json
+          key: japanese-learner-history-${{ github.run_id }}
