@@ -109,8 +109,18 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
         alerts = db.list_alerts(limit=15)
         news_pushed = db.list_news(limit=10, pushed_only=True)
 
-        # Compute per-stock and currency-grouped portfolio P&L + 5D sparkline points
+        # Live USD/JPY FX rate for unified multi-currency total assets & position weights
+        try:
+            usdjpy = float(db.get_meta("usdjpy_rate", "155.0") or 155.0)
+            if usdjpy <= 50:
+                usdjpy = 155.0
+        except ValueError:
+            usdjpy = 155.0
+
+        # Compute per-stock and currency-grouped portfolio P&L + 5D sparkline points + allocation %
         pnl_by_currency: Dict[str, Dict[str, float]] = {}
+        total_assets_usd = 0.0
+        total_cost_usd = 0.0
         for w in watchlist:
             # Parse cached 5D sparkline and append live current price so the rightmost tip ticks live
             pts: list[float] = []
@@ -133,27 +143,50 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
             shares = w.get("shares")
             avg_cost = w.get("avg_cost")
             cur = w.get("currency") or ("JPY" if w["market"] == "JP" else "USD")
-            if shares and avg_cost and price is not None:
-                cost_val = float(shares) * float(avg_cost)
+            if shares and price is not None:
                 mkt_val = float(shares) * float(price)
-                pnl_val = mkt_val - cost_val
-                pnl_pct = (pnl_val / cost_val) * 100.0 if cost_val else 0.0
+                mkt_val_usd = (mkt_val / usdjpy) if cur == "JPY" else mkt_val
                 w["market_value"] = round(mkt_val, 2)
-                w["cost_value"] = round(cost_val, 2)
-                w["unrealized_pnl"] = round(pnl_val, 2)
-                w["unrealized_pnl_pct"] = round(pnl_pct, 2)
-                bucket = pnl_by_currency.setdefault(cur, {"cost": 0.0, "value": 0.0, "pnl": 0.0})
-                bucket["cost"] = round(bucket["cost"] + cost_val, 2)
-                bucket["value"] = round(bucket["value"] + mkt_val, 2)
-                bucket["pnl"] = round(bucket["pnl"] + pnl_val, 2)
+                w["market_value_usd"] = round(mkt_val_usd, 2)
+                total_assets_usd += mkt_val_usd
+
+                if avg_cost:
+                    cost_val = float(shares) * float(avg_cost)
+                    cost_val_usd = (cost_val / usdjpy) if cur == "JPY" else cost_val
+                    total_cost_usd += cost_val_usd
+                    pnl_val = mkt_val - cost_val
+                    pnl_pct = (pnl_val / cost_val) * 100.0 if cost_val else 0.0
+                    w["cost_value"] = round(cost_val, 2)
+                    w["unrealized_pnl"] = round(pnl_val, 2)
+                    w["unrealized_pnl_pct"] = round(pnl_pct, 2)
+                    bucket = pnl_by_currency.setdefault(cur, {"cost": 0.0, "value": 0.0, "pnl": 0.0})
+                    bucket["cost"] = round(bucket["cost"] + cost_val, 2)
+                    bucket["value"] = round(bucket["value"] + mkt_val, 2)
+                    bucket["pnl"] = round(bucket["pnl"] + pnl_val, 2)
+                else:
+                    w["cost_value"] = None
+                    w["unrealized_pnl"] = None
+                    w["unrealized_pnl_pct"] = None
             else:
                 w["market_value"] = None
+                w["market_value_usd"] = None
                 w["cost_value"] = None
                 w["unrealized_pnl"] = None
                 w["unrealized_pnl_pct"] = None
 
+        # Assign unified portfolio allocation % to each holding
+        for w in watchlist:
+            mv_usd = w.get("market_value_usd")
+            if mv_usd is not None and total_assets_usd > 0:
+                w["position_weight_pct"] = round((mv_usd / total_assets_usd) * 100.0, 2)
+            else:
+                w["position_weight_pct"] = None
+
         for bucket in pnl_by_currency.values():
             bucket["pnl_pct"] = round((bucket["pnl"] / bucket["cost"]) * 100.0, 2) if bucket["cost"] else 0.0
+
+        total_pnl_usd = total_assets_usd - total_cost_usd
+        total_pnl_pct = (total_pnl_usd / total_cost_usd) * 100.0 if total_cost_usd > 0 else 0.0
 
         return {
             "watchlist": watchlist,
@@ -170,6 +203,12 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
                 "recent_alerts_count": len(alerts),
                 "recent_pushed_news_count": len(news_pushed),
                 "portfolio_by_currency": pnl_by_currency,
+                "usdjpy_rate": usdjpy,
+                "total_assets_usd": round(total_assets_usd, 2),
+                "total_assets_jpy": round(total_assets_usd * usdjpy, 0),
+                "total_cost_usd": round(total_cost_usd, 2),
+                "total_pnl_usd": round(total_pnl_usd, 2),
+                "total_pnl_pct": round(total_pnl_pct, 2),
             },
         }
 

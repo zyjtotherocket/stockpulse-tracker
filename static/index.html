@@ -36,25 +36,25 @@
 
     <!-- Summary Strip -->
     <section class="stats-grid">
-      <div class="stat-card">
-        <span class="stat-label">监控标的</span>
-        <strong class="stat-value" id="stat-total">-</strong>
-        <span class="stat-sub" id="stat-split">美股 - · 日股 -</span>
+      <div class="stat-card stat-card-accent">
+        <span class="stat-label">💰 实时持仓总资产（美股 + 日股折合）</span>
+        <strong class="stat-value" id="stat-total-assets">-</strong>
+        <span class="stat-sub" id="stat-assets-sub">折合日元 - · 汇率 -</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">持仓总浮盈亏</span>
+        <span class="stat-label">📊 实时持仓总浮盈亏</span>
         <strong class="stat-value" id="stat-pnl">-</strong>
-        <span class="stat-sub" id="stat-pnl-sub">市值 - / 成本 -</span>
+        <span class="stat-sub" id="stat-pnl-sub">USD - · JPY -</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">Telegram 推送</span>
+        <span class="stat-label">📨 监控标的 / Telegram</span>
         <strong class="stat-value" id="stat-tg">-</strong>
-        <span class="stat-sub" id="stat-last-sync">上次同步: -</span>
+        <span class="stat-sub" id="stat-last-sync">美股 - · 日股 - · 上次同步 -</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">资讯筛选 / 异动阈值</span>
+        <span class="stat-label">🧠 预警引擎 / 异动阈值</span>
         <strong class="stat-value" id="stat-llm">-</strong>
-        <span class="stat-sub" id="stat-news-sync">阈值 ±3.0% · 上次扫讯: -</span>
+        <span class="stat-sub" id="stat-news-sync">阈值 ±4.0% · 扫讯: -</span>
       </div>
     </section>
 
@@ -87,13 +87,14 @@
               <th>5日走势</th>
               <th class="num">日涨跌幅</th>
               <th class="num">持仓 / 成本</th>
+              <th>仓位比例</th>
               <th class="num">浮盈亏</th>
               <th>异动进度 (±阈值)</th>
               <th class="num">操作</th>
             </tr>
           </thead>
           <tbody id="watchlist-body">
-            <tr><td colspan="9" class="empty-row">正在拉取实时行情...</td></tr>
+            <tr><td colspan="10" class="empty-row">正在拉取实时行情...</td></tr>
           </tbody>
         </table>
       </div>
@@ -313,6 +314,23 @@
           <button type="submit" class="btn btn-primary">确认添加</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Deep Analysis & Forecast Modal -->
+  <div class="modal-backdrop hidden" id="analysis-modal">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h3 id="am-title">📊 深度综合分析与预测</h3>
+        <button class="icon-btn" id="btn-close-analysis">✕</button>
+      </div>
+      <div id="am-body" class="analysis-body">
+        <div class="empty-card">正在拉取 3 个月量价指标、宏观/同业对照与最新资讯，生成综合分析与情景预测...</div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="btn-push-analysis">📨 推送此分析到 Telegram</button>
+        <button type="button" class="btn btn-primary" id="btn-done-analysis">关闭</button>
+      </div>
     </div>
   </div>
 

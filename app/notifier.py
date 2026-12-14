@@ -66,23 +66,57 @@ def format_price_alert_html(
 
     analysis_block = ""
     if analysis:
-        driver = analysis.get("driver_tag", "快速归因")
-        cause = analysis.get("cause", "")
-        nature = analysis.get("nature", "")
-        watch = analysis.get("watch_point", "")
-        bm = analysis.get("benchmarks_summary", "")
+        driver = analysis.get("driver_tag", "综合归因")
+        exec_sum = analysis.get("executive_summary", "")
+        fund_news = analysis.get("fundamental_news") or analysis.get("cause", "")
+        tech_flow = analysis.get("technical_flow") or analysis.get("nature", "")
+        macro_peer = analysis.get("macro_peer", "")
+        f_base = analysis.get("forecast_base", "")
+        f_bull = analysis.get("forecast_bull", "")
+        f_bear = analysis.get("forecast_bear", "")
+        pos_strat = analysis.get("position_strategy") or analysis.get("watch_point", "")
+        tech = analysis.get("technicals") or {}
+        c_sym = "¥" if currency == "JPY" else "$"
+
         parts = [
             "",
-            f"<b>⚡ 快速分析（{html.escape(driver)}）</b>",
+            f"<b>📊 综合深度分析与预测（{html.escape(str(driver))}）</b>",
         ]
-        if cause:
-            parts.append(f"• <b>波动主因</b>：{html.escape(cause)}")
-        if nature:
-            parts.append(f"• <b>性质评估</b>：{html.escape(nature)}")
-        if watch:
-            parts.append(f"• <b>观察要点</b>：{html.escape(watch)}")
-        if bm:
-            parts.append(f"• <b>同期参照</b>：{html.escape(bm)}")
+        if exec_sum:
+            parts.append(f"🎯 <b>核心结论</b>：{html.escape(str(exec_sum))}")
+        if fund_news:
+            parts.append(f"📰 <b>消息与基本面</b>：{html.escape(str(fund_news))}")
+        if tech_flow:
+            parts.append(f"📈 <b>量价技术诊断</b>：{html.escape(str(tech_flow))}")
+
+        # Compact quantitative indicator strip
+        q_bits: List[str] = []
+        if tech.get("rsi14") is not None:
+            q_bits.append(f"RSI(14)={tech['rsi14']}")
+        if tech.get("ma20") is not None:
+            q_bits.append(f"MA20={c_sym}{tech['ma20']}")
+        if tech.get("vol_ratio") is not None:
+            q_bits.append(f"量比={tech['vol_ratio']}x")
+        if tech.get("sup_20d") is not None and tech.get("res_20d") is not None:
+            q_bits.append(f"20日支撑/压力={c_sym}{tech['sup_20d']}~{c_sym}{tech['res_20d']}")
+        if q_bits:
+            parts.append(f"📐 <code>{html.escape(' | '.join(q_bits))}</code>")
+
+        if macro_peer:
+            parts.append(f"🌍 <b>宏观与同业</b>：{html.escape(str(macro_peer))}")
+
+        if f_base or f_bull or f_bear:
+            parts.append("🔮 <b>未来 1–5 日情景预测</b>：")
+            if f_base:
+                parts.append(f"  • {html.escape(str(f_base))}")
+            if f_bull:
+                parts.append(f"  • {html.escape(str(f_bull))}")
+            if f_bear:
+                parts.append(f"  • {html.escape(str(f_bear))}")
+
+        if pos_strat:
+            parts.append(f"🛡️ <b>持仓策略与观察位</b>：{html.escape(str(pos_strat))}")
+
         analysis_block = "\n".join(parts)
 
     body = (
@@ -94,6 +128,9 @@ def format_price_alert_html(
         f"{position_line}"
         f"{analysis_block}"
     )
+    # Guard Telegram's 4096-character limit
+    if len(body) > 3950:
+        body = body[:3940] + "\n…"
     return title, body
 
 

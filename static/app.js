@@ -146,47 +146,58 @@ function renderHeader(data) {
     ? `后台运行中 · 每 ${scheduler.price_refresh_seconds}s 刷新`
     : "后台已暂停";
 
-  $("#stat-total").textContent = `${summary.total_stocks} 只`;
-  $("#stat-split").textContent = `美股 ${summary.us_count} · 日股 ${summary.jp_count}`;
+  // Card 1: Unified Total Portfolio Assets (USD + JPY equivalent)
+  const assetsEl = $("#stat-total-assets");
+  const assetsSub = $("#stat-assets-sub");
+  const totUsd = Number(summary.total_assets_usd || 0);
+  const totJpy = Number(summary.total_assets_jpy || 0);
+  const fx = Number(summary.usdjpy_rate || 155);
+  if (totUsd > 0) {
+    assetsEl.textContent = `$${totUsd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    assetsEl.style.color = "#f8fafc";
+    assetsSub.textContent = `≈ ¥${Math.round(totJpy).toLocaleString("en-US")} · 1 USD = ${fx.toFixed(1)} JPY`;
+  } else {
+    assetsEl.textContent = "未录入持仓";
+    assetsEl.style.color = "#8ea0bc";
+    assetsSub.textContent = "录入股数与成本后实时折算总资产";
+  }
 
+  // Card 2: Combined Unrealized P&L + USD/JPY breakdown
   const pnlEl = $("#stat-pnl");
   const pnlSub = $("#stat-pnl-sub");
   const port = summary.portfolio_by_currency || {};
   const currencies = Object.keys(port);
-  if (currencies.length) {
-    const primaryCur = port.USD ? "USD" : currencies[0];
-    const b = port[primaryCur];
-    const sign = b.pnl >= 0 ? "+" : "";
-    const curSym = primaryCur === "JPY" ? "¥" : "$";
-    pnlEl.textContent = `${primaryCur} ${sign}${curSym}${Number(b.pnl).toLocaleString("en-US", { minimumFractionDigits: primaryCur === "JPY" ? 0 : 2, maximumFractionDigits: primaryCur === "JPY" ? 0 : 2 })} (${sign}${Number(b.pnl_pct).toFixed(2)}%)`;
-    pnlEl.style.color = b.pnl >= 0 ? "#34d399" : "#f87171";
+  if (totUsd > 0 && Number(summary.total_cost_usd || 0) > 0) {
+    const tPnl = Number(summary.total_pnl_usd || 0);
+    const tPct = Number(summary.total_pnl_pct || 0);
+    const sg = tPnl >= 0 ? "+" : "";
+    pnlEl.textContent = `${sg}$${tPnl.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${sg}${tPct.toFixed(2)}%)`;
+    pnlEl.style.color = tPnl >= 0 ? "#34d399" : "#f87171";
 
-    const otherCurs = currencies.filter((c) => c !== primaryCur);
-    if (otherCurs.length) {
-      const parts = otherCurs.map((c) => {
-        const x = port[c];
-        const s = c === "JPY" ? "¥" : "$";
-        const sg = x.pnl >= 0 ? "+" : "";
-        const dec = c === "JPY" ? 0 : 2;
-        return `${c} ${sg}${s}${Number(x.pnl).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} (${sg}${Number(x.pnl_pct).toFixed(2)}%)`;
-      });
-      pnlSub.textContent = parts.join(" · ");
-    } else {
-      const s = primaryCur === "JPY" ? "¥" : "$";
-      pnlSub.textContent = `市值 ${s}${Number(b.value).toLocaleString("en-US", { maximumFractionDigits: 0 })} / 成本 ${s}${Number(b.cost).toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
-    }
+    const parts = currencies.map((c) => {
+      const x = port[c];
+      const s = c === "JPY" ? "¥" : "$";
+      const sgn = x.pnl >= 0 ? "+" : "";
+      const dec = c === "JPY" ? 0 : 0;
+      return `${c} ${sgn}${s}${Number(x.pnl).toLocaleString("en-US", { minimumFractionDigits: dec, maximumFractionDigits: dec })} (${sgn}${Number(x.pnl_pct).toFixed(1)}%)`;
+    });
+    pnlSub.textContent = parts.join(" · ") || "-";
   } else {
     pnlEl.textContent = "未录入持仓";
     pnlEl.style.color = "#8ea0bc";
     pnlSub.textContent = "可为标的填写股数和成本自动算盈亏";
   }
 
-  $("#stat-tg").textContent = summary.telegram_configured ? "✅ 已配置" : "⚠️ 未配置";
+  // Card 3: Watchlist count + Telegram status
+  $("#stat-tg").textContent = summary.telegram_configured
+    ? `${summary.total_stocks} 只 · ✅ TG已连`
+    : `${summary.total_stocks} 只 · ⚠️ 未配TG`;
   $("#stat-tg").style.color = summary.telegram_configured ? "#34d399" : "#fbbf24";
-  $("#stat-last-sync").textContent = `上次行情同步: ${fmtTime(scheduler.last_price_refresh)}`;
+  $("#stat-last-sync").textContent = `美股 ${summary.us_count} · 日股 ${summary.jp_count} · 同步 ${fmtTime(scheduler.last_price_refresh)}`;
 
+  // Card 4: AI Filter + Threshold
   $("#stat-llm").textContent = summary.llm_active ? `🤖 混合 AI (${summary.llm_provider})` : "📐 高精度规则";
-  $("#stat-news-sync").textContent = `阈值 ±${Number(summary.alert_threshold_pct).toFixed(1)}% · 扫讯: ${fmtTime(scheduler.last_news_refresh)}`;
+  $("#stat-news-sync").textContent = `阈值 ±${Number(summary.alert_threshold_pct).toFixed(1)}% · 扫讯 ${fmtTime(scheduler.last_news_refresh)}`;
 }
 
 function renderSparklineSvg(symbol, points, change5dPct, currency) {
@@ -245,7 +256,7 @@ function renderWatchlist(data) {
   );
 
   if (!items.length) {
-    tbody.innerHTML = `<tr><td colspan="9" class="empty-row">当前市场下暂无自选股，点击右上角「+ 添加股票」开始监控。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="empty-row">当前市场下暂无自选股，点击右上角「+ 添加股票」开始监控。</td></tr>`;
     return;
   }
 
@@ -295,6 +306,27 @@ function renderWatchlist(data) {
         state.lastPrices[s.symbol] = Number(s.price);
       }
 
+      let weightCell = `<span style="color:#64748b">-</span>`;
+      if (s.position_weight_pct != null && s.market_value_usd != null) {
+        const wPct = Number(s.position_weight_pct);
+        const mvUsdStr = `$${Number(s.market_value_usd).toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+        const origTip =
+          currency === "JPY" && s.market_value != null
+            ? `折合美元 ${mvUsdStr}（原币种 ¥${Math.round(Number(s.market_value)).toLocaleString("en-US")}）`
+            : `当前市值 ${mvUsdStr}`;
+        weightCell = `
+          <div class="weight-wrap" title="${escHtml(origTip)}">
+            <div class="weight-top">
+              <span class="weight-pct">${wPct.toFixed(1)}%</span>
+              <span class="weight-val">${mvUsdStr}</span>
+            </div>
+            <div class="weight-bar">
+              <div class="weight-fill" style="width:${Math.min(100, wPct).toFixed(1)}%"></div>
+            </div>
+          </div>
+        `;
+      }
+
       return `
         <tr>
           <td>
@@ -313,6 +345,7 @@ function renderWatchlist(data) {
           <td>${renderSparklineSvg(s.symbol, s.sparkline_5d, s.change_5d_pct, currency)}</td>
           <td class="num"><span class="pct-pill ${pctClass}">${pctText}</span></td>
           <td class="num">${posCell}</td>
+          <td>${weightCell}</td>
           <td class="num">${pnlCell}</td>
           <td>
             <div class="meter-wrap">
@@ -325,7 +358,7 @@ function renderWatchlist(data) {
             </div>
           </td>
           <td class="num">
-            <button class="btn btn-secondary btn-sm" onclick="quickAnalyze('${escHtml(s.symbol)}')">速诊</button>
+            <button class="btn btn-secondary btn-sm" onclick="quickAnalyze('${escHtml(s.symbol)}')">深析</button>
             <button class="btn btn-secondary btn-sm" onclick="editPosition('${escHtml(s.symbol)}', ${s.shares ?? "''"}, ${s.avg_cost ?? "''"})">持仓</button>
             <button class="btn btn-secondary btn-sm" onclick="editThreshold('${escHtml(s.symbol)}', ${thr})">阈值</button>
             <button class="btn btn-danger btn-sm" onclick="removeStock('${escHtml(s.symbol)}')">删除</button>
@@ -345,20 +378,87 @@ function populateNewsSymbolFilter(watchlist) {
   sel.value = cur;
 }
 
+let currentAnalysisSymbol = null;
+
 window.quickAnalyze = async function (symbol) {
-  showToast(`🔍 正在结合大盘/汇率与最新资讯快速分析 ${symbol}...`);
+  currentAnalysisSymbol = symbol;
+  const modal = $("#analysis-modal");
+  const titleEl = $("#am-title");
+  const bodyEl = $("#am-body");
+  titleEl.textContent = `📊 ${symbol} 综合深度分析与未来 1–5 日预测`;
+  bodyEl.innerHTML = `<div class="empty-card">⏳ 正在拉取 ${escHtml(symbol)} 3 个月量价技术指标（MA/RSI/ATR/量比）、宏观与同业超额收益、近 24 小时新闻并生成综合预测...</div>`;
+  modal.classList.remove("hidden");
+
   try {
-    const res = await api(`/api/watchlist/${encodeURIComponent(symbol)}/analyze?push_telegram=true`, {
+    const res = await api(`/api/watchlist/${encodeURIComponent(symbol)}/analyze?push_telegram=false`, {
       method: "POST",
     });
+    const q = res.quote || {};
     const a = res.analysis || {};
-    const msg = `[${symbol} · ${a.driver_tag || "快速分析"}]\n主因：${a.cause || "-"}\n性质：${a.nature || "-"}\n观察：${a.watch_point || "-"}`;
-    showToast(res.delivery?.ok ? `✅ ${symbol} 快速分析已同步推送到 Telegram` : `${symbol} 分析完成`);
-    alert(msg);
-    loadDashboard();
-    if (state.activeTab === "alerts") loadAlerts();
+    const t = a.technicals || {};
+    const cur = q.currency || "USD";
+    const pct = q.change_pct != null ? `${Number(q.change_pct) > 0 ? "+" : ""}${Number(q.change_pct).toFixed(2)}%` : "-";
+    const fmtRet = (v) => (v != null ? `${Number(v) > 0 ? "+" : ""}${Number(v).toFixed(1)}%` : "-");
+
+    titleEl.textContent = `📊 ${symbol} 深度分析 · ${a.driver_tag || "综合归因"} (${fmtPrice(q.price, cur)} ${pct})`;
+    bodyEl.innerHTML = `
+      <div class="am-metrics">
+        <div class="am-metric"><span>趋势形态</span><strong>${escHtml(t.trend_label || "-")}</strong></div>
+        <div class="am-metric"><span>RSI(14) / 量比</span><strong>${t.rsi14 ?? "-"} / ${t.vol_ratio != null ? t.vol_ratio + "x" : "-"}</strong></div>
+        <div class="am-metric"><span>均线 MA5 / MA20</span><strong>${fmtPrice(t.ma5, cur)} / ${fmtPrice(t.ma20, cur)}</strong></div>
+        <div class="am-metric"><span>多周期 5日 / 20日</span><strong>${fmtRet(t.ret_5d)} / ${fmtRet(t.ret_20d)}</strong></div>
+        <div class="am-metric"><span>20日支撑 / 压力</span><strong>${fmtPrice(t.sup_20d, cur)} ~ ${fmtPrice(t.res_20d, cur)}</strong></div>
+        <div class="am-metric"><span>ATR(14) 日均波幅</span><strong>${fmtPrice(t.atr14, cur)} (${t.atr_pct ?? "-"}%)</strong></div>
+        <div class="am-metric"><span>52周区间</span><strong>${fmtPrice(t.low_52w, cur)} ~ ${fmtPrice(t.high_52w, cur)}</strong></div>
+        <div class="am-metric"><span>你的仓位状态</span><strong>${escHtml(a.position?.has_position ? `${a.position.weight_pct}% (${a.position.weight_tier})` : "仅观察")}</strong></div>
+      </div>
+
+      <div class="am-section am-highlight">
+        <h4>🎯 核心定性结论</h4>
+        <div>${escHtml(a.executive_summary || "-")}</div>
+      </div>
+
+      <div class="am-section">
+        <h4>📰 消息面与基本面深度归因</h4>
+        <div>${escHtml(a.fundamental_news || a.cause || "-")}</div>
+      </div>
+
+      <div class="am-section">
+        <h4>📈 量价与技术面诊断</h4>
+        <div>${escHtml(a.technical_flow || a.nature || "-")}</div>
+      </div>
+
+      <div class="am-section">
+        <h4>🌍 宏观环境与同业相对强弱</h4>
+        <div>${escHtml(a.macro_peer || "-")}</div>
+        <div style="margin-top:6px;font-size:11.5px;color:#8ea0bc">宏观：${escHtml(a.benchmarks_summary || "-")} ｜ 同业：${escHtml(a.peers_summary || "-")}</div>
+      </div>
+
+      <div>
+        <div style="font-size:13px;font-weight:700;color:#c4b5fd;margin-bottom:8px">🔮 未来 1–5 个交易日情景预测</div>
+        <div class="am-scenarios">
+          <div class="am-scen am-scen-base">
+            <div class="am-scen-title" style="color:#93c5fd">⚖️ 基准情景</div>
+            <div>${escHtml(a.forecast_base || "-")}</div>
+          </div>
+          <div class="am-scen am-scen-bull">
+            <div class="am-scen-title" style="color:#34d399">🚀 乐观情景</div>
+            <div>${escHtml(a.forecast_bull || "-")}</div>
+          </div>
+          <div class="am-scen am-scen-bear">
+            <div class="am-scen-title" style="color:#f87171">⚠️ 风险情景</div>
+            <div>${escHtml(a.forecast_bear || "-")}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="am-section">
+        <h4>🛡️ 持仓策略与关键风控位</h4>
+        <div>${escHtml(a.position_strategy || a.watch_point || "-")}</div>
+      </div>
+    `;
   } catch (err) {
-    showToast(`分析失败: ${err.message}`, true);
+    bodyEl.innerHTML = `<div class="empty-card">分析失败：${escHtml(err.message)}</div>`;
   }
 };
 
@@ -729,6 +829,30 @@ function initEvents() {
   $("#btn-open-add").addEventListener("click", () => modal.classList.remove("hidden"));
   $("#btn-close-modal").addEventListener("click", closeModal);
   $("#btn-cancel-modal").addEventListener("click", closeModal);
+
+  const analysisModal = $("#analysis-modal");
+  const closeAnalysis = () => analysisModal.classList.add("hidden");
+  $("#btn-close-analysis").addEventListener("click", closeAnalysis);
+  $("#btn-done-analysis").addEventListener("click", closeAnalysis);
+  $("#btn-push-analysis").addEventListener("click", async () => {
+    if (!currentAnalysisSymbol) return;
+    const btn = $("#btn-push-analysis");
+    btn.disabled = true;
+    btn.textContent = "📨 正在推送...";
+    try {
+      const res = await api(
+        `/api/watchlist/${encodeURIComponent(currentAnalysisSymbol)}/analyze?push_telegram=true`,
+        { method: "POST" }
+      );
+      showToast(res.delivery?.ok ? `✅ ${currentAnalysisSymbol} 综合分析已推送到 Telegram` : (res.delivery?.detail || "推送未成功"), !res.delivery?.ok);
+      if (state.activeTab === "alerts") loadAlerts();
+    } catch (err) {
+      showToast(`推送失败: ${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "📨 推送此分析到 Telegram";
+    }
+  });
 
   $("#add-stock-form").addEventListener("submit", async (e) => {
     e.preventDefault();

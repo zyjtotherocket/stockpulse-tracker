@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from app.market_hours import get_market_status
+from app.market_hours import JP_TZ, US_TZ, get_market_status
 
 logger = logging.getLogger("stock_tracker.price")
 
@@ -110,6 +110,14 @@ def parse_yahoo_chart_payload(
     day_low = meta.get("regularMarketDayLow")
     volume = meta.get("regularMarketVolume")
 
+    # Derive actual quote trading_date from Yahoo's real market timestamp (prevents stale Friday quotes alerting on Monday!)
+    eff_ts = max(int(reg_time or 0), int(last_ts or 0))
+    tz = JP_TZ if market.upper() == "JP" else US_TZ
+    if eff_ts > 0:
+        quote_trading_date = datetime.fromtimestamp(eff_ts, tz=timezone.utc).astimezone(tz).strftime("%Y-%m-%d")
+    else:
+        quote_trading_date = str(market_info["trading_date"])
+
     return {
         "symbol": symbol.upper(),
         "market": market.upper(),
@@ -123,10 +131,13 @@ def parse_yahoo_chart_payload(
         "day_low": round(float(day_low), 4) if day_low is not None else None,
         "volume": int(volume) if volume is not None else None,
         "market_state": session_state,
+        "quote_trading_date": quote_trading_date,
         "source": "yahoo_v8",
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "raw": {
             "regularMarketPrice": regular_price,
+            "regularMarketTime": reg_time,
+            "lastTickTime": last_ts,
             "exchangeName": meta.get("exchangeName"),
             "instrumentType": meta.get("instrumentType"),
         },
@@ -262,3 +273,32 @@ async def fetch_all_sparklines(
             await _run(temp_client)
 
     return results
+
+
+async def fetch_usdjpy_rate(client: Optional[httpx.AsyncClient] = None) -> Optional[float]:
+    """Fetch live USD/JPY exchange rate from Yahoo Finance (JPY=X)."""
+    async def _get(c: httpx.AsyncClient) -> Optional[float]:
+        for tmpl in YAHOO_CHART_ENDPOINTS:
+            url = tmpl.format(symbol="JPY=X")
+            try:
+                resp = await c.get(
+                    url,
+                    params={"interval": "1m", "range": "1d"},
+                    headers=DEFAULT_HEADERS,
+                    timeout=8.0,
+                )
+                if resp.status_code != 200:
+                    continue
+                results = (resp.json().get("chart") or {}).get("result") or []
+                if results:
+                    price = (results[0].get("meta") or {}).get("regularMarketPrice")
+                    if price and float(price) > 50:
+                        return round(float(price), 3)
+            except Exception:
+                continue
+        return None
+
+    if client is not None:
+        return await _get(client)
+    async with httpx.AsyncClient(follow_redirects=True) as temp_client:
+        return await _get(temp_client)

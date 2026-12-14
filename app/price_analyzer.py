@@ -1,12 +1,13 @@
-"""Rapid real-time analysis engine bundled with ±3% price-alert notifications."""
+"""Comprehensive buy-side price fluctuation analysis & multi-scenario forecasting engine."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import math
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -17,16 +18,33 @@ from app.price_fetcher import DEFAULT_HEADERS, parse_yahoo_chart_payload
 
 logger = logging.getLogger("stock_tracker.analyzer")
 
-US_BENCHMARKS = [
+US_MACRO_BENCHMARKS = [
     ("^IXIC", "纳斯达克"),
     ("^GSPC", "标普500"),
     ("^SOX", "费城半导体"),
+    ("^VIX", "VIX恐慌指数"),
+    ("^TNX", "10年美债收益率"),
 ]
 
-JP_BENCHMARKS = [
+JP_MACRO_BENCHMARKS = [
     ("^N225", "日经225"),
     ("JPY=X", "美元/日元"),
+    ("^GSPC", "标普500"),
+    ("^TNX", "10年美债收益率"),
 ]
+
+# Stock-specific peer baskets for relative-strength (Alpha vs Beta) attribution
+PEER_MAP: Dict[str, List[Tuple[str, str]]] = {
+    "ANT": [("NVDA", "英伟达"), ("GOOGL", "谷歌"), ("MSFT", "微软")],
+    "GOOGL": [("MSFT", "微软"), ("META", "Meta"), ("NVDA", "英伟达")],
+    "GOOG": [("MSFT", "微软"), ("META", "Meta"), ("NVDA", "英伟达")],
+    "GGLL": [("GOOGL", "谷歌正股"), ("MSFT", "微软"), ("META", "Meta")],
+    "SOXL": [("NVDA", "英伟达"), ("AVGO", "博通"), ("TSM", "台积电")],
+    "CSCO": [("ANET", "Arista"), ("AVGO", "博通"), ("HPE", "惠普企业")],
+    "6902.T": [("7203.T", "丰田汽车"), ("7267.T", "本田")],
+    "4188.T": [("4063.T", "信越化学"), ("4005.T", "住友化学")],
+    "5332.T": [("5938.T", "LIXIL"), ("1925.T", "大和房屋")],
+}
 
 
 async def _fetch_benchmark_one(
@@ -37,7 +55,7 @@ async def _fetch_benchmark_one(
     try:
         resp = await client.get(
             f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
-            params={"interval": "1d", "range": "2d"},
+            params={"interval": "1d", "range": "1d"},
             headers=DEFAULT_HEADERS,
             timeout=6.0,
         )
@@ -56,16 +74,175 @@ async def _fetch_benchmark_one(
         return None
 
 
-async def fetch_market_context(
+async def fetch_market_and_peer_context(
     client: httpx.AsyncClient,
+    symbol: str,
     market: str,
-) -> List[Dict[str, Any]]:
-    pairs = JP_BENCHMARKS if market.upper() == "JP" else US_BENCHMARKS
-    results = await asyncio.gather(
-        *(_fetch_benchmark_one(client, sym, lbl) for sym, lbl in pairs),
-        return_exceptions=True,
-    )
-    return [r for r in results if isinstance(r, dict)]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    macro_pairs = JP_MACRO_BENCHMARKS if market.upper() == "JP" else US_MACRO_BENCHMARKS
+    peer_pairs = PEER_MAP.get(symbol.upper(), [])
+
+    macro_tasks = [_fetch_benchmark_one(client, s, l) for s, l in macro_pairs]
+    peer_tasks = [_fetch_benchmark_one(client, s, l) for s, l in peer_pairs]
+    all_res = await asyncio.gather(*(macro_tasks + peer_tasks), return_exceptions=True)
+
+    n_macro = len(macro_tasks)
+    macros = [r for r in all_res[:n_macro] if isinstance(r, dict)]
+    peers = [r for r in all_res[n_macro:] if isinstance(r, dict)]
+    return macros, peers
+
+
+async def fetch_technical_profile(
+    client: httpx.AsyncClient,
+    symbol: str,
+    current_price: Optional[float] = None,
+    current_volume: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Fetch 3-month daily OHLCV bars and compute institutional technical indicators."""
+    profile: Dict[str, Any] = {}
+    try:
+        resp = await client.get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
+            params={"interval": "1d", "range": "3mo", "includePrePost": "false"},
+            headers=DEFAULT_HEADERS,
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return profile
+        results = (resp.json().get("chart") or {}).get("result") or []
+        if not results:
+            return profile
+
+        item = results[0]
+        meta = item.get("meta") or {}
+        q0 = ((item.get("indicators") or {}).get("quote") or [{}])[0]
+        raw_c = q0.get("close") or []
+        raw_h = q0.get("high") or []
+        raw_l = q0.get("low") or []
+        raw_v = q0.get("volume") or []
+
+        bars: List[Tuple[float, float, float, int]] = []
+        for c, h, l, v in zip(raw_c, raw_h, raw_l, raw_v):
+            if c is None:
+                continue
+            cf = float(c)
+            hf = float(h) if h is not None else cf
+            lf = float(l) if l is not None else cf
+            vf = int(v) if v is not None else 0
+            bars.append((cf, hf, lf, vf))
+
+        if len(bars) < 5:
+            return profile
+
+        closes = [b[0] for b in bars]
+        highs = [b[1] for b in bars]
+        lows = [b[2] for b in bars]
+        vols = [b[3] for b in bars]
+
+        px = float(current_price) if current_price is not None else closes[-1]
+        # Append live price if meaningfully different from last daily close
+        eff_closes = closes + ([px] if abs(px - closes[-1]) > 1e-4 else [])
+
+        def _sma(arr: List[float], n: int) -> Optional[float]:
+            if len(arr) < n:
+                return None
+            return round(sum(arr[-n:]) / n, 2)
+
+        ma5 = _sma(eff_closes, 5)
+        ma20 = _sma(eff_closes, 20)
+        ma60 = _sma(eff_closes, 60)
+
+        # RSI(14)
+        rsi14 = None
+        if len(eff_closes) >= 15:
+            diffs = [eff_closes[i] - eff_closes[i - 1] for i in range(1, len(eff_closes))]
+            recent14 = diffs[-14:]
+            gains = sum(d for d in recent14 if d > 0) / 14.0
+            losses = sum(-d for d in recent14 if d < 0) / 14.0
+            if losses == 0:
+                rsi14 = 100.0
+            else:
+                rs = gains / losses
+                rsi14 = round(100.0 - (100.0 / (1.0 + rs)), 1)
+
+        # ATR(14) — Average True Range for realistic 1-5 day expected move bounds
+        atr14 = None
+        atr_pct = None
+        if len(bars) >= 15:
+            trs = []
+            for i in range(1, len(bars)):
+                prev_c = bars[i - 1][0]
+                _, hi, lo, _ = bars[i]
+                tr = max(hi - lo, abs(hi - prev_c), abs(lo - prev_c))
+                trs.append(tr)
+            atr_val = sum(trs[-14:]) / min(14, len(trs))
+            atr14 = round(atr_val, 2)
+            atr_pct = round((atr_val / px) * 100.0, 2) if px else None
+
+        # Multi-horizon returns
+        def _ret(days: int) -> Optional[float]:
+            if len(closes) <= days or closes[-1 - days] == 0:
+                return None
+            return round(((px - closes[-1 - days]) / closes[-1 - days]) * 100.0, 2)
+
+        ret_5d = _ret(5)
+        ret_20d = _ret(20)
+        ret_60d = _ret(min(60, len(closes) - 1))
+
+        # Volume ratio vs 20-day average
+        valid_vols = [v for v in vols[:-1][-20:] if v > 0]
+        avg_vol_20 = (sum(valid_vols) / len(valid_vols)) if valid_vols else None
+        cur_vol = current_volume if current_volume else (vols[-1] if vols else None)
+        vol_ratio = round(cur_vol / avg_vol_20, 2) if (cur_vol and avg_vol_20) else None
+
+        # Swing Support & Resistance levels (5d & 20d & 60d)
+        sup_5d = round(min(lows[-5:]), 2)
+        res_5d = round(max(highs[-5:]), 2)
+        sup_20d = round(min(lows[-20:]), 2) if len(lows) >= 10 else sup_5d
+        res_20d = round(max(highs[-20:]), 2) if len(highs) >= 10 else res_5d
+        high_52w = meta.get("fiftyTwoWeekHigh")
+        low_52w = meta.get("fiftyTwoWeekLow")
+
+        # Trend structure classification
+        if ma5 and ma20 and px > ma5 > ma20:
+            trend_label = "短中期多头排列"
+        elif ma5 and ma20 and px < ma5 < ma20:
+            trend_label = "短中期空头压制"
+        elif ma20 and px < ma20:
+            trend_label = "位于20日均线下方（偏弱震荡）"
+        elif ma20 and px >= ma20:
+            trend_label = "站上20日均线（偏强震荡）"
+        else:
+            trend_label = "数据不足"
+
+        # Expected 5-day 1-sigma range using ATR * sqrt(5)
+        exp_5d_move = round(atr14 * math.sqrt(5) * 0.75, 2) if atr14 else None
+
+        profile = {
+            "bars_count": len(bars),
+            "ma5": ma5,
+            "ma20": ma20,
+            "ma60": ma60,
+            "rsi14": rsi14,
+            "atr14": atr14,
+            "atr_pct": atr_pct,
+            "ret_5d": ret_5d,
+            "ret_20d": ret_20d,
+            "ret_60d": ret_60d,
+            "vol_ratio": vol_ratio,
+            "sup_5d": sup_5d,
+            "res_5d": res_5d,
+            "sup_20d": sup_20d,
+            "res_20d": res_20d,
+            "high_52w": round(float(high_52w), 2) if high_52w else None,
+            "low_52w": round(float(low_52w), 2) if low_52w else None,
+            "trend_label": trend_label,
+            "exp_5d_low": round(max(0.01, px - exp_5d_move), 2) if exp_5d_move else sup_20d,
+            "exp_5d_high": round(px + exp_5d_move, 2) if exp_5d_move else res_20d,
+        }
+    except Exception as exc:
+        logger.debug("Technical profile fetch failed for %s: %s", symbol, exc)
+    return profile
 
 
 def _extract_json(text: str) -> Optional[Dict[str, Any]]:
@@ -92,46 +269,145 @@ def _intraday_position_note(quote: Dict[str, Any]) -> str:
     if price is None or hi is None or lo is None or hi <= lo:
         return "盘前/盘后或日内区间数据有限"
     pos = (float(price) - float(lo)) / (float(hi) - float(lo))
+    if pos > 1.0:
+        return "已突破今日盘中高点，多头延伸强劲"
+    if pos < 0.0:
+        return "已跌破今日盘中低点，抛压仍在延续"
     if pos <= 0.2:
-        return "当前贴近日内最低点，抛压仍占上风"
+        return f"贴近日内低点（{int(pos * 100)}%分位），空头抛压占优"
     if pos >= 0.8:
-        return "当前贴近日内最高点，买盘动能强劲"
-    return f"位于今日振幅的 {int(pos * 100)}% 分位附近"
+        return f"贴近日内高点（{int(pos * 100)}%分位），多头动能强劲"
+    return f"处于今日振幅 {int(pos * 100)}% 分位"
+
+
+def _compute_position_context(
+    db: Database,
+    stock: Dict[str, Any],
+    quote: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Compute exact position P&L and unified USD portfolio weight for tailored risk guidance."""
+    shares = stock.get("shares")
+    avg_cost = stock.get("avg_cost")
+    price = quote.get("price")
+    cur = quote.get("currency") or ("JPY" if stock["market"] == "JP" else "USD")
+    if not shares or price is None:
+        return {"has_position": False, "summary": "未录入持仓（仅观察标的）"}
+
+    try:
+        usdjpy = float(db.get_meta("usdjpy_rate", "155.0") or 155.0)
+    except ValueError:
+        usdjpy = 155.0
+
+    # Calculate total USD portfolio value across all holdings
+    total_usd = 0.0
+    for w in db.list_watchlist(enabled_only=False):
+        sh = w.get("shares")
+        p = w.get("price")
+        if w["symbol"] == stock["symbol"]:
+            p = price
+        if sh and p is not None:
+            mv = float(sh) * float(p)
+            w_cur = w.get("currency") or ("JPY" if w["market"] == "JP" else "USD")
+            total_usd += (mv / usdjpy) if w_cur == "JPY" else mv
+
+    sh_f = float(shares)
+    px_f = float(price)
+    mv = sh_f * px_f
+    mv_usd = (mv / usdjpy) if cur == "JPY" else mv
+    weight_pct = round((mv_usd / total_usd) * 100.0, 1) if total_usd > 0 else 0.0
+
+    pnl_text = ""
+    pnl_pct = None
+    if avg_cost:
+        cost_f = float(avg_cost)
+        pnl = (px_f - cost_f) * sh_f
+        pnl_pct = round(((px_f - cost_f) / cost_f) * 100.0, 2) if cost_f else 0.0
+        sym_c = "¥" if cur == "JPY" else "$"
+        pnl_text = f"成本 {sym_c}{cost_f:g}，当前浮盈亏 {pnl:+,.0f} ({pnl_pct:+.2f}%)"
+
+    weight_tier = "核心重仓" if weight_pct >= 25 else ("中等仓位" if weight_pct >= 10 else "轻仓/卫星仓")
+    return {
+        "has_position": True,
+        "shares": sh_f,
+        "avg_cost": float(avg_cost) if avg_cost else None,
+        "pnl_pct": pnl_pct,
+        "weight_pct": weight_pct,
+        "weight_tier": weight_tier,
+        "market_value_usd": round(mv_usd, 2),
+        "summary": f"{sh_f:g} 股（占总资产 {weight_pct:.1f}%，属于{weight_tier}），{pnl_text}",
+    }
 
 
 def _build_fallback_analysis(
     stock: Dict[str, Any],
     quote: Dict[str, Any],
-    benchmarks: List[Dict[str, Any]],
+    macros: List[Dict[str, Any]],
+    peers: List[Dict[str, Any]],
+    tech: Dict[str, Any],
     headlines: List[Dict[str, Any]],
-) -> Dict[str, str]:
+    pos_ctx: Dict[str, Any],
+) -> Dict[str, Any]:
     pct = float(quote.get("change_pct") or 0.0)
-    bm_text = "、".join(f"{b['label']} {b['change_pct']:+.2f}%" for b in benchmarks) or "暂无大盘数据"
-    pos_note = _intraday_position_note(quote)
+    cur = quote.get("currency") or ("JPY" if stock["market"] == "JP" else "USD")
+    c_sym = "¥" if cur == "JPY" else "$"
+    bm_text = "、".join(f"{b['label']} {b['change_pct']:+.2f}%" for b in macros) or "暂无"
+    peer_text = "、".join(f"{p['label']} {p['change_pct']:+.2f}%" for p in peers) or "暂无"
 
-    # Check if move aligns strongly with benchmark
-    same_dir_bm = [b for b in benchmarks if b["change_pct"] * pct > 0 and abs(b["change_pct"]) >= 1.0]
-    if stock["symbol"] == "SOXL":
+    same_dir = [b for b in macros[:3] if b["change_pct"] * pct > 0 and abs(b["change_pct"]) >= 1.0]
+    if stock["symbol"] in {"SOXL", "GGLL"}:
         driver_tag = "板块杠杆共振"
-        cause = f"SOXL 为半导体 3 倍杠杆 ETF，同期参照：{bm_text}。"
+        cause = f"{stock['symbol']} 为杠杆 ETF，受正股/板块联动放大影响。同期宏观：{bm_text}；关联标的：{peer_text}。"
     elif headlines:
-        driver_tag = "消息与大盘共振" if same_dir_bm else "个股消息驱动"
-        cause = f"最新相关动态：「{headlines[0]['title'][:55]}」（{headlines[0]['source']}）；大盘参照：{bm_text}。"
-    elif same_dir_bm:
+        driver_tag = "消息与大盘共振" if same_dir else "个股事件驱动"
+        cause = f"最新高关联动态：「{headlines[0]['title'][:60]}」（{headlines[0]['source']}）；同期大盘：{bm_text}。"
+    elif same_dir:
         driver_tag = "大盘板块联动"
-        cause = f"未见突发重大个股公告，走势主要受大盘/板块带动（{bm_text}）。"
+        cause = f"未见突发个股公告，走势主要跟随大盘/板块及宏观情绪波动（{bm_text}）。"
     else:
-        driver_tag = "情绪/资金波动"
-        cause = f"暂未检索到突发重大公告，疑似资金面或盘前盘后流动性波动（同期 {bm_text}）。"
+        driver_tag = "流动性/技术面波动"
+        cause = f"暂未发现新个股突发公告，疑似资金换手或盘前盘后流动性偏薄所致（同期 {bm_text}）。"
 
-    nature = f"当前波动 {pct:+.2f}%，{pos_note}。"
-    watch_point = "建议留意后续成交量配合及是否出现官方 8-K / 权威媒体跟进确认。"
+    rsi = tech.get("rsi14")
+    ma20 = tech.get("ma20")
+    vol_r = tech.get("vol_ratio")
+    tech_summary = (
+        f"形态：{tech.get('trend_label', '震荡')}；{_intraday_position_note(quote)}。"
+        + (f" RSI(14)={rsi}，" if rsi is not None else "")
+        + (f"MA20={c_sym}{ma20}，" if ma20 is not None else "")
+        + (f"量比={vol_r}x。" if vol_r is not None else "")
+    )
+    sup = tech.get("sup_20d") or tech.get("sup_5d")
+    res = tech.get("res_20d") or tech.get("res_5d")
+    lo5 = tech.get("exp_5d_low")
+    hi5 = tech.get("exp_5d_high")
+
+    forecast_text = (
+        f"基准情景(55%)：未来1-5日大概率在 {c_sym}{lo5} ~ {c_sym}{hi5} 区间震荡消化；"
+        f"乐观情景(25%)：若放量突破 {c_sym}{res} 压力位有望修复上行；"
+        f"风险情景(20%)：若跌破 {c_sym}{sup} 关键支撑需防进一步下探。"
+    )
+    strategy = (
+        f"持仓视角（{pos_ctx['summary']}）：重点盯紧 {c_sym}{sup} 支撑与 {c_sym}{res} 压力位的量能确认，避免在情绪极端时盲目追涨杀跌。"
+    )
+
     return {
         "driver_tag": driver_tag,
+        "executive_summary": f"{stock['symbol']} 波动 {pct:+.2f}%，核心属性偏「{driver_tag}」，需结合量能与关键支撑压力位确认延续性。",
         "cause": cause,
-        "nature": nature,
-        "watch_point": watch_point,
+        "fundamental_news": cause,
+        "nature": tech_summary,
+        "technical_flow": tech_summary,
+        "macro_peer": f"宏观基准：{bm_text}；同业对照：{peer_text}。",
+        "forecast_base": f"55% 概率在 {c_sym}{lo5} ~ {c_sym}{hi5} 区间震荡消化",
+        "forecast_bull": f"25% 概率放量突破 {c_sym}{res} 压力位开启反弹",
+        "forecast_bear": f"20% 概率跌破 {c_sym}{sup} 支撑位延续下行",
+        "forecast_summary": forecast_text,
+        "watch_point": strategy,
+        "position_strategy": strategy,
         "benchmarks_summary": bm_text,
+        "peers_summary": peer_text,
+        "technicals": tech,
+        "position": pos_ctx,
         "used_llm": "false",
     }
 
@@ -142,30 +418,38 @@ async def generate_rapid_price_analysis(
     stock: Dict[str, Any],
     quote: Dict[str, Any],
     reason: str = "",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """
-    Generate a fast (~3-6s) cause + nature + watch-point analysis whenever a stock moves >= ±3%.
-    Always returns a clean dict (graceful fallback if LLM is disabled or times out).
+    Generate a comprehensive multi-dimensional analysis & 1-5 day scenario forecast
+    combining technicals (MA/RSI/ATR/Volume/Support-Resistance), macro/peers, news,
+    and user position weight/cost basis.
     """
     sym = stock["symbol"]
     market = stock["market"]
+    cur = quote.get("currency") or ("JPY" if market == "JP" else "USD")
+    c_sym = "¥" if cur == "JPY" else "$"
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
-        # Fetch live benchmarks + freshest breaking headlines concurrently
-        bm_task = fetch_market_context(client, market)
-        news_task = fetch_news_for_stock(client, stock, max_age_hours=6)
-        benchmarks, live_news = await asyncio.gather(bm_task, news_task, return_exceptions=True)
+        ctx_task = fetch_market_and_peer_context(client, sym, market)
+        tech_task = fetch_technical_profile(
+            client, sym, current_price=quote.get("price"), current_volume=quote.get("volume")
+        )
+        news_task = fetch_news_for_stock(client, stock, max_age_hours=24)
 
-        if not isinstance(benchmarks, list):
-            benchmarks = []
+        ctx_res, tech_res, live_news = await asyncio.gather(
+            ctx_task, tech_task, news_task, return_exceptions=True
+        )
+
+        macros, peers = ctx_res if isinstance(ctx_res, tuple) else ([], [])
+        tech = tech_res if isinstance(tech_res, dict) else {}
         if not isinstance(live_news, list):
             live_news = []
 
-        # Merge with recent DB news (high-score items from the last few hours)
-        db_news = db.list_news(limit=6, symbol=sym)
+        # Combine freshest 24h headlines + recent high-score DB news for multi-day narrative
+        db_news = db.list_news(limit=8, symbol=sym)
         seen_titles = set()
         headlines: List[Dict[str, Any]] = []
-        for item in live_news[:6]:
+        for item in live_news[:8]:
             t = item["title"]
             if t not in seen_titles:
                 seen_titles.add(t)
@@ -173,76 +457,113 @@ async def generate_rapid_price_analysis(
                 headlines.append({"title": t, "source": item.get("source", ""), "age": age})
         for row in db_news:
             t = row["title"]
-            if t not in seen_titles and len(headlines) < 7:
+            if t not in seen_titles and len(headlines) < 10:
                 seen_titles.add(t)
+                summary_part = f"（摘要:{row['ai_summary']}）" if row.get("ai_summary") else ""
                 headlines.append(
                     {
-                        "title": t,
+                        "title": f"{t}{summary_part}",
                         "source": row.get("source", ""),
                         "age": f"权重{row.get('final_score', 0)}",
                     }
                 )
 
-        fallback = _build_fallback_analysis(stock, quote, benchmarks, headlines)
+        pos_ctx = _compute_position_context(db, stock, quote)
+        fallback = _build_fallback_analysis(stock, quote, macros, peers, tech, headlines, pos_ctx)
 
         provider = settings.llm_provider.lower()
         api_key = settings.llm_api_key.strip()
         if provider not in {"gemini", "openai"} or not api_key:
             return fallback
 
-        bm_line = "、".join(f"{b['label']} {b['change_pct']:+.2f}%" for b in benchmarks) or "暂无"
-        news_lines = "\n".join(
-            f"- [{h['source']} · {h['age']}] {h['title']}" for h in headlines[:6]
-        ) or "- 过去 6 小时内未抓到新突发个股新闻"
+        macro_line = "、".join(f"{b['label']} {b['price']} ({b['change_pct']:+.2f}%)" for b in macros) or "暂无"
+        peer_line = "、".join(f"{p['label']}({p['symbol']}) {p['change_pct']:+.2f}%" for p in peers) or "暂无"
+        news_block = "\n".join(
+            f"- [{h['source']} · {h['age']}] {h['title']}" for h in headlines[:8]
+        ) or "- 过去 24 小时内未检索到显著突发个股公告"
 
-        pos_text = "未录入持仓"
-        if stock.get("shares") and stock.get("avg_cost") and quote.get("price") is not None:
-            sh = float(stock["shares"])
-            cost = float(stock["avg_cost"])
-            cur = float(quote["price"])
-            pnl_pct = ((cur - cost) / cost) * 100.0 if cost else 0.0
-            pos_text = f"{sh:g} 股，成本 {cost}，当前浮盈亏 {pnl_pct:+.2f}%"
+        # Compute alpha vs primary benchmark
+        stock_pct = float(quote.get("change_pct") or 0.0)
+        primary_bm = macros[0] if macros else None
+        alpha_str = (
+            f"相对 {primary_bm['label']} 超额收益 {stock_pct - float(primary_bm['change_pct']):+.2f}%"
+            if primary_bm
+            else "暂无超额收益对照"
+        )
+
+        tech_lines = (
+            f"趋势形态：{tech.get('trend_label', '未知')} | 日内位置：{_intraday_position_note(quote)}\n"
+            f"均线参考：MA5={c_sym}{tech.get('ma5')} / MA20={c_sym}{tech.get('ma20')} / MA60={c_sym}{tech.get('ma60')}\n"
+            f"动量与波动：RSI(14)={tech.get('rsi14')} | ATR(14)={c_sym}{tech.get('atr14')} ({tech.get('atr_pct')}%) | 量比={tech.get('vol_ratio')}x\n"
+            f"多周期涨跌：5日={tech.get('ret_5d')}% | 20日={tech.get('ret_20d')}% | 60日={tech.get('ret_60d')}%\n"
+            f"关键价位：5日区间 {c_sym}{tech.get('sup_5d')}~{c_sym}{tech.get('res_5d')} | 20日区间 {c_sym}{tech.get('sup_20d')}~{c_sym}{tech.get('res_20d')} | 52周区间 {c_sym}{tech.get('low_52w')}~{c_sym}{tech.get('high_52w')}\n"
+            f"ATR统计未来5日1σ合理波动区间：{c_sym}{tech.get('exp_5d_low')} ~ {c_sym}{tech.get('exp_5d_high')}"
+        )
 
         prompt = (
-            "你是一位资深美股/日股交易台实时研究员。一只自选股刚刚触发了 ±3% 以上异动提醒，"
-            "请基于以下实时行情、大盘板块对照与最新突发新闻，给出极精炼、高密度的【秒级快速分析】，"
-            "帮助投资者 5 秒内看懂为什么波动以及接下来该重点观察什么。\n\n"
-            f"标的：{sym} ({stock.get('name', '')}, {market}市场)\n"
-            f"最新价：{quote.get('price')} {quote.get('currency', '')}（昨收 {quote.get('previous_close')}，涨跌幅 {quote.get('change_pct'):+.2f}%）\n"
-            f"市场阶段：{quote.get('market_state')} | 日内位置：{_intraday_position_note(quote)}\n"
-            f"触发条件：{reason or '突破 ±3% 阈值'}\n"
-            f"用户持仓：{pos_text}\n"
-            f"同期大盘/板块/汇率：{bm_line}\n"
-            f"最新相关资讯（近 6 小时）：\n{news_lines}\n\n"
-            "要求：\n"
-            "1. 绝不编造未在资讯中出现的具体数字或财报数据；若无明显个股新消息，直接诚实判断为大盘/板块/汇率/杠杆或盘前流动性驱动。\n"
-            "2. 每项 1 句话、直奔重点，适合手机 Telegram 一眼看完，不给盲目买卖指令，但给出客观关键观察位/风险点。\n"
-            "只输出合法 JSON：\n"
-            '{"driver_tag": "个股消息驱动"|"大盘板块联动"|"板块杠杆共振"|"汇率宏观驱动"|"流动性/情绪波动", '
-            '"cause": "一句话说明核心波动主因（结合消息或大盘/汇率对照）", '
-            '"nature": "一句话判断属于基本面实质变化还是短期情绪/技术面/杠杆放大", '
-            '"watch_point": "一句话结合持仓状态与日内位置给出接下来最值得盯的观察点"}'
+            "你是一位顶级买方多策略对冲基金的首席股票研究员与交易策略师。请基于下面提供的完整定量技术指标、"
+            "宏观与同业超额收益对照、最新 24 小时资讯脉络以及投资者真实持仓与仓位占比，撰写一份【深度、扎实、有量化依据的综合分析与未来 1-5 个交易日情景预测】，"
+            "严禁说空洞套话，所有结论必须落到具体数据、相对强弱、逻辑传导与具体价格位！\n\n"
+            f"【标的概况】{sym} ({stock.get('name', '')}, {market}市场, 币种 {cur})\n"
+            f"【实时行情】当前 {c_sym}{quote.get('price')}（昨收 {c_sym}{quote.get('previous_close')}，当日涨跌 {stock_pct:+.2f}%，阶段 {quote.get('market_state')}，触发原因：{reason or '主动深度诊断'}）\n"
+            f"【超额表现】{alpha_str}\n"
+            f"【宏观与风险偏好】{macro_line}\n"
+            f"【核心同业对照】{peer_line}\n"
+            f"【量价与技术面定量数据】\n{tech_lines}\n"
+            f"【用户真实持仓与仓位权重】{pos_ctx['summary']}\n"
+            f"【近 24 小时资讯与事件脉络】\n{news_block}\n\n"
+            "写作要求：\n"
+            "1. 严格基于上述真实数据推演，绝不编造未给出的财报数字或假新闻；若无个股突发公告，需诚实深入分析为何出现独立超额波动或板块/汇率/杠杆联动。\n"
+            "2. 对未来 1-5 个交易日给出明确的【三情景概率预测】（基准/乐观/风险，三者概率之和=100%），每个情景必须给出明确触发条件和具体价格目标/区间（以当前币种标价）。\n"
+            "3. 持仓应对建议必须结合用户实际仓位占比（重仓需强调回撤控制/对冲或分批减仓条件，轻仓杠杆 ETF 需强调波动损耗与严格止损/左侧纪律），给出具体可观察的价格触发位。\n"
+            "请只输出合法 JSON 对象，字段如下：\n"
+            '{"driver_tag": "个股事件驱动"|"大盘板块联动"|"板块杠杆共振"|"汇率宏观驱动"|"技术面破位/反弹"|"流动性情绪波动", '
+            '"executive_summary": "2句核心定性结论：一眼看穿本次波动的本质（Alpha vs Beta）及短期多空胜率倾向", '
+            '"fundamental_news": "2-3句深度归因：拆解消息面/基本面/产业链逻辑，说明催化是一次性情绪还是持续性逻辑变化", '
+            '"technical_flow": "2-3句量价与技术诊断：明确引用 MA5/MA20/MA60、RSI(14)、量比、多周期趋势和日内承接力", '
+            '"macro_peer": "1-2句宏观与同业对比：结合 VIX/美债/费半或日元汇率与核心同业表现，判断外部环境顺风还是逆风", '
+            '"forecast_base": "基准情景(XX%概率)：未来1-5日预期走势、目标价格区间与核心逻辑", '
+            '"forecast_bull": "乐观情景(XX%概率)：触发条件（具体价位或事件）及上方压力/反弹目标位", '
+            '"forecast_bear": "风险情景(XX%概率)：触发条件（跌破具体支撑位或利空扩散）及下方防线/风险区间", '
+            '"position_strategy": "2-3句针对用户当前持仓成本与仓位占比的操作与风控预案（具体观察位、何时观望/何时警惕减仓或分批承接）"}'
         )
 
         try:
             llm_data: Optional[Dict[str, Any]] = None
             if provider == "gemini":
-                model = settings.llm_model or "gemini-3.5-flash-lite"
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                resp = await client.post(
-                    url,
-                    params={"key": api_key},
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"},
-                    },
-                    timeout=12.0,
-                )
-                if resp.status_code == 200:
-                    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    llm_data = _extract_json(text)
-                else:
-                    logger.warning("Gemini rapid analysis HTTP %s: %s", resp.status_code, resp.text[:160])
+                primary_model = settings.llm_model or "gemini-3.5-flash-lite"
+                candidate_models = [primary_model, primary_model]
+                if primary_model != "gemini-3.5-flash":
+                    candidate_models.append("gemini-3.5-flash")
+
+                for idx, model in enumerate(candidate_models):
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    resp = await client.post(
+                        url,
+                        params={"key": api_key},
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {
+                                "temperature": 0.2,
+                                "responseMimeType": "application/json",
+                            },
+                        },
+                        timeout=24.0,
+                    )
+                    if resp.status_code == 200:
+                        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        llm_data = _extract_json(text)
+                        break
+                    logger.warning(
+                        "Gemini deep analysis (%s) HTTP %s: %s",
+                        model,
+                        resp.status_code,
+                        resp.text[:160],
+                    )
+                    if resp.status_code in {429, 500, 502, 503, 504} and idx + 1 < len(candidate_models):
+                        await asyncio.sleep(1.5)
+                        continue
+                    break
             elif provider == "openai":
                 url = f"{settings.llm_base_url}/chat/completions"
                 resp = await client.post(
@@ -250,29 +571,49 @@ async def generate_rapid_price_analysis(
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                     json={
                         "model": settings.llm_model or "gpt-4o-mini",
-                        "temperature": 0.15,
+                        "temperature": 0.2,
                         "response_format": {"type": "json_object"},
                         "messages": [
-                            {"role": "system", "content": "You are a concise equity desk analyst returning valid JSON only."},
+                            {"role": "system", "content": "You are a senior buy-side equity strategist returning valid JSON only."},
                             {"role": "user", "content": prompt},
                         ],
                     },
-                    timeout=12.0,
+                    timeout=24.0,
                 )
                 if resp.status_code == 200:
                     text = resp.json()["choices"][0]["message"]["content"]
                     llm_data = _extract_json(text)
 
-            if llm_data and llm_data.get("cause"):
+            if llm_data and llm_data.get("executive_summary"):
+                f_base = str(llm_data.get("forecast_base") or fallback["forecast_base"]).strip()
+                f_bull = str(llm_data.get("forecast_bull") or fallback["forecast_bull"]).strip()
+                f_bear = str(llm_data.get("forecast_bear") or fallback["forecast_bear"]).strip()
+                pos_strat = str(llm_data.get("position_strategy") or fallback["position_strategy"]).strip()
+                fund_news = str(llm_data.get("fundamental_news") or fallback["fundamental_news"]).strip()
+                tech_flow = str(llm_data.get("technical_flow") or fallback["technical_flow"]).strip()
+
                 return {
                     "driver_tag": str(llm_data.get("driver_tag") or fallback["driver_tag"]).strip(),
-                    "cause": str(llm_data.get("cause") or fallback["cause"]).strip(),
-                    "nature": str(llm_data.get("nature") or fallback["nature"]).strip(),
-                    "watch_point": str(llm_data.get("watch_point") or fallback["watch_point"]).strip(),
-                    "benchmarks_summary": bm_line,
+                    "executive_summary": str(llm_data.get("executive_summary")).strip(),
+                    "fundamental_news": fund_news,
+                    "technical_flow": tech_flow,
+                    "macro_peer": str(llm_data.get("macro_peer") or fallback["macro_peer"]).strip(),
+                    "forecast_base": f_base,
+                    "forecast_bull": f_bull,
+                    "forecast_bear": f_bear,
+                    "forecast_summary": f"• {f_base}\n• {f_bull}\n• {f_bear}",
+                    "position_strategy": pos_strat,
+                    # Backward-compatible summary fields
+                    "cause": fund_news,
+                    "nature": tech_flow,
+                    "watch_point": pos_strat,
+                    "benchmarks_summary": macro_line,
+                    "peers_summary": peer_line,
+                    "technicals": tech,
+                    "position": pos_ctx,
                     "used_llm": "true",
                 }
         except Exception as exc:
-            logger.warning("Rapid price analysis LLM error for %s, using fallback: %s", sym, exc)
+            logger.warning("Deep price analysis LLM error for %s, using fallback: %s", sym, exc)
 
         return fallback

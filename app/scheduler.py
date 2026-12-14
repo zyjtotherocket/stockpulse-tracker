@@ -22,7 +22,7 @@ from app.notifier import (
     format_price_alert_html,
 )
 from app.price_analyzer import generate_rapid_price_analysis
-from app.price_fetcher import fetch_all_quotes, fetch_all_sparklines
+from app.price_fetcher import fetch_all_quotes, fetch_all_sparklines, fetch_usdjpy_rate
 
 logger = logging.getLogger("stock_tracker.scheduler")
 
@@ -37,6 +37,7 @@ class MonitorScheduler:
         self._live_subscribers: Set[asyncio.Queue] = set()
         self._in_flight_alerts: Set[str] = set()
         self._last_sparkline_sync: float = 0.0
+        self._last_fx_sync: float = 0.0
         self._price_lock = asyncio.Lock()
         self._news_lock = asyncio.Lock()
 
@@ -142,6 +143,23 @@ class MonitorScheduler:
         finally:
             self._in_flight_alerts.discard(sym)
 
+    async def refresh_fx_if_needed(
+        self,
+        force: bool = False,
+        client: Optional[httpx.AsyncClient] = None,
+    ) -> None:
+        """Refresh live USD/JPY exchange rate every 60s for unified US+JP total assets."""
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_fx_sync) < 60.0 and self.db.get_meta("usdjpy_rate", ""):
+            return
+        try:
+            rate = await fetch_usdjpy_rate(client=client)
+            if rate:
+                self.db.set_meta("usdjpy_rate", str(rate))
+                self._last_fx_sync = now_m
+        except Exception as exc:
+            logger.debug("FX rate refresh error: %s", exc)
+
     async def refresh_sparklines_if_needed(
         self,
         watchlist: List[Dict[str, Any]],
@@ -192,6 +210,7 @@ class MonitorScheduler:
                                 include_extended_hours=settings.include_extended_hours,
                                 client=client,
                             )
+                            await self.refresh_fx_if_needed(force=False, client=client)
                             await self.refresh_sparklines_if_needed(watchlist, force=False, client=client)
                             for stock in targets:
                                 sym = stock["symbol"]
@@ -279,6 +298,7 @@ class MonitorScheduler:
                 targets,
                 include_extended_hours=settings.include_extended_hours,
             )
+            await self.refresh_fx_if_needed(force=False)
             await self.refresh_sparklines_if_needed(watchlist, force=False)
 
             alerts_sent = 0

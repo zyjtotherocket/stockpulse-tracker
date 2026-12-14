@@ -139,6 +139,16 @@ def test_stepped_alert_engine_anti_spam_and_escalation(tmp_path: Path):
     assert d4.level == -1
     commit_price_alert_state(db, d4, now_utc=day1)
 
+    # Stale quote from prior trading day (e.g. Friday's -6% fetched on Monday) must NOT alert!
+    d_stale = evaluate_price_alert(
+        db,
+        stock,
+        {"change_pct": -6.28, "quote_trading_date": "2026-12-06"},
+        settings,
+        now_utc=day1,
+    )
+    assert d_stale.should_alert is False
+
     # Next trading day at +4.1% -> resets and alerts again!
     day2 = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
     d5 = evaluate_price_alert(db, stock, {"change_pct": 4.1}, settings, now_utc=day2)
@@ -238,22 +248,28 @@ def test_news_filter_distinguishes_high_signal_from_spam():
     assert sec_item.timeliness_type == "前瞻预警"
     assert sec_item.rule_score >= 90
 
-    # Price alert bundled with rapid analysis renders cleanly
+    # Price alert bundled with comprehensive deep analysis & forecast renders cleanly
     _, p_body = format_price_alert_html(
         {"symbol": "SOXL", "market": "US", "name": "SOXL", "shares": 10, "avg_cost": 40.0},
         {"price": 34.5, "previous_close": 38.0, "change_pct": -9.21, "currency": "USD", "day_high": 36.0, "day_low": 34.0, "market_state": "REGULAR"},
-        "当日首次突破 -3.0%",
+        "当日首次突破 -4.0%",
         analysis={
             "driver_tag": "板块杠杆共振",
-            "cause": "费城半导体指数大跌带动3倍杠杆ETF放大下行。",
-            "nature": "板块情绪与杠杆放大效应为主。",
-            "watch_point": "关注费半指数能否止跌企稳。",
-            "benchmarks_summary": "费城半导体 -4.58%",
+            "executive_summary": "费城半导体指数大跌带动3倍杠杆ETF放大下行，短期空头占优。",
+            "fundamental_news": "费城半导体指数大跌带动3倍杠杆ETF放大下行。",
+            "technical_flow": "RSI(14)=32.5 接近超卖，跌破MA20均线。",
+            "macro_peer": "VIX升至21，英伟达与博通同步回调。",
+            "forecast_base": "基准情景(55%)：未来1-5日在31.5~36.0美元区间震荡。",
+            "forecast_bull": "乐观情景(25%)：放量站回36.5美元上方开启反弹。",
+            "forecast_bear": "风险情景(20%)：跌破31.5美元支撑继续下探29美元。",
+            "position_strategy": "轻仓杠杆ETF严格控制回撤，关注31.5支撑确认。",
+            "technicals": {"rsi14": 32.5, "ma20": 37.2, "vol_ratio": 1.4, "sup_20d": 31.5, "res_20d": 41.0},
         },
     )
-    assert "快速分析（板块杠杆共振）" in p_body
-    assert "波动主因" in p_body
-    assert "观察要点" in p_body
+    assert "综合深度分析与预测（板块杠杆共振）" in p_body
+    assert "未来 1–5 日情景预测" in p_body
+    assert "持仓策略与观察位" in p_body
+    assert "RSI(14)=32.5" in p_body
 
     title, body = format_news_digest_html(
         [{"symbol": "ANT", "category": "确切消息", "sentiment": "利空", "final_score": 76, "ai_summary": "测试汇总摘要", "url": "https://example.com"}],

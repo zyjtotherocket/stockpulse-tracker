@@ -63,7 +63,21 @@ def evaluate_price_alert(
     direction = "UP" if level > 0 else ("DOWN" if level < 0 else "NONE")
 
     market_status = get_market_status(market, now_utc)
-    trading_date = str(market_status["trading_date"])
+    today_date = str(market_status["trading_date"])
+    trading_date = str(quote.get("quote_trading_date") or today_date)
+
+    # Guard: never alert on a stale quote from a prior trading day (e.g. Friday's close fetched on Monday wake-up)
+    if trading_date < today_date:
+        return PriceAlertDecision(
+            should_alert=False,
+            symbol=symbol,
+            direction="NONE",
+            level=0,
+            threshold_pct=threshold_pct,
+            change_pct=change_pct,
+            trading_date=trading_date,
+            reason=f"行情数据仍为旧交易日({trading_date})，跳过防误报",
+        )
 
     if level == 0:
         return PriceAlertDecision(
