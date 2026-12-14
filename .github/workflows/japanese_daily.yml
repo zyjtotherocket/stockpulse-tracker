@@ -19,7 +19,7 @@ concurrency:
 jobs:
   daily-study:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,6 +39,8 @@ jobs:
 
       - name: Generate & push 20 N2/N1 words + 5 sentences to Telegram
         env:
+          JAPANESE_TELEGRAM_BOT_TOKEN: ${{ secrets.JAPANESE_TELEGRAM_BOT_TOKEN }}
+          JAPANESE_TELEGRAM_CHAT_ID: ${{ secrets.JAPANESE_TELEGRAM_CHAT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
