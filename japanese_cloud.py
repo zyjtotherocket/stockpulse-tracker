@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,9 +46,10 @@ TELEGRAM_MAX_CHARS = 3900
 
 DEFAULT_MODEL_CANDIDATES = [
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
 ]
 
 DAILY_THEMES = [
@@ -233,26 +235,39 @@ def call_gemini(api_key: str, prompt: str, preferred_model: str = "") -> Tuple[D
                 },
             }
         ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            logger.info("Calling Gemini model: %s", model)
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = _extract_json(text)
-            return parsed, model
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:240].replace(api_key, "***")
-            last_err = f"{model} HTTP {exc.code}: {err_body}"
-            logger.warning("Model %s failed (%s), trying next fallback...", model, exc.code)
-        except Exception as exc:
-            last_err = f"{model} error: {str(exc).replace(api_key, '***')}"
-            logger.warning("Model %s error: %s", model, last_err)
+        for retry in range(3):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                logger.info("Calling Gemini model: %s (attempt %d/3)", model, retry + 1)
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                text = data["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = _extract_json(text)
+                return parsed, model
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:240].replace(api_key, "***")
+                last_err = f"{model} HTTP {exc.code}: {err_body}"
+                if exc.code in {429, 500, 502, 503, 504} and retry < 2:
+                    wait_s = 5 * (retry + 1)
+                    logger.warning("Model %s transient HTTP %s; retrying in %ds...", model, exc.code, wait_s)
+                    time.sleep(wait_s)
+                    continue
+                logger.warning("Model %s failed (%s), trying next fallback...", model, exc.code)
+                break
+            except Exception as exc:
+                last_err = f"{model} error: {str(exc).replace(api_key, '***')}"
+                if retry < 2:
+                    wait_s = 5 * (retry + 1)
+                    logger.warning("Model %s transient error; retrying in %ds...", model, wait_s)
+                    time.sleep(wait_s)
+                    continue
+                logger.warning("Model %s error: %s", model, last_err)
+                break
 
     raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
