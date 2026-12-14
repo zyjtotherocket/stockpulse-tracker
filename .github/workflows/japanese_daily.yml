@@ -50,7 +50,7 @@ jobs:
           fi
 
       - name: Save updated vocabulary history
-        if: always()
+        if: success()
         uses: actions/cache/save@v4
         with:
           path: data/japanese_history.json
