@@ -66,8 +66,11 @@ class AppSettings:
 
     llm_provider: str = "none"  # none | gemini | openai
     llm_api_key: str = ""
-    llm_model: str = "gemini-3.5-flash-lite"
+    llm_model: str = "gemini-3.1-flash-lite"
     llm_base_url: str = "https://api.openai.com/v1"
+
+    opportunity_report_enabled: bool = True
+    opportunity_report_hour_jst: int = 20
 
     @classmethod
     def from_env(cls) -> "AppSettings":
@@ -93,8 +96,10 @@ class AppSettings:
             news_digest_interval_minutes=max(15, min(1440, _env_int("NEWS_DIGEST_INTERVAL_MINUTES", 120))),
             llm_provider=os.getenv("LLM_PROVIDER", "none").strip().lower() or "none",
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
-            llm_model=os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
+            llm_model=os.getenv("LLM_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite",
             llm_base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
+            opportunity_report_enabled=_env_bool("OPPORTUNITY_REPORT_ENABLED", True),
+            opportunity_report_hour_jst=max(0, min(23, _env_int("OPPORTUNITY_REPORT_HOUR_JST", 20))),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -102,7 +107,7 @@ class AppSettings:
 
     def apply_overrides(self, overrides: Dict[str, str]) -> "AppSettings":
         data = self.to_dict()
-        bool_fields = {"market_hours_only", "include_extended_hours"}
+        bool_fields = {"market_hours_only", "include_extended_hours", "opportunity_report_enabled"}
         int_fields = {
             "port",
             "price_refresh_seconds",
@@ -114,6 +119,7 @@ class AppSettings:
             "news_prefilter_score",
             "news_max_age_hours",
             "news_digest_interval_minutes",
+            "opportunity_report_hour_jst",
         }
         float_fields = {"default_alert_threshold_pct", "alert_step_pct"}
 
@@ -145,5 +151,6 @@ class AppSettings:
         data["news_immediate_score"] = max(data["news_min_score"], min(98, int(data["news_immediate_score"])))
         data["news_prefilter_score"] = max(20, min(85, int(data["news_prefilter_score"])))
         data["news_digest_interval_minutes"] = max(15, min(1440, int(data["news_digest_interval_minutes"])))
+        data["opportunity_report_hour_jst"] = max(0, min(23, int(data["opportunity_report_hour_jst"])))
         data["llm_base_url"] = str(data["llm_base_url"]).rstrip("/")
         return AppSettings(**data)

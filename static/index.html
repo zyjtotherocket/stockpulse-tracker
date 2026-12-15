@@ -61,6 +61,7 @@
     <!-- Navigation Tabs -->
     <nav class="tabs">
       <button class="tab active" data-tab="watchlist">📈 实时自选股</button>
+      <button class="tab" data-tab="opportunities">🧭 每日机会挖掘</button>
       <button class="tab" data-tab="news">🔥 高权重资讯 &amp; 传闻</button>
       <button class="tab" data-tab="alerts">🔔 推送记录</button>
       <button class="tab" data-tab="settings">⚙️ 系统设置</button>
@@ -97,6 +98,23 @@
             <tr><td colspan="10" class="empty-row">正在拉取实时行情...</td></tr>
           </tbody>
         </table>
+      </div>
+    </main>
+
+    <!-- TAB 1.5: DAILY OPPORTUNITY DISCOVERY -->
+    <main class="tab-panel" id="panel-opportunities">
+      <div class="panel-toolbar">
+        <div class="toolbar-hint">
+          每天日本时间 <strong>20:00 JST</strong> 自动扫描过去 24 小时全市场热点、行业轮动与量价异动，挖掘至少 3 只持仓外的新机会并给出换仓建议
+        </div>
+        <div class="toolbar-right" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="opp-history-select" class="input-select" style="display:none"></select>
+          <button class="btn btn-secondary btn-sm" id="btn-gen-opp">✨ 立即生成今日报告</button>
+          <button class="btn btn-primary btn-sm" id="btn-gen-opp-push">📨 生成并推送 Telegram</button>
+        </div>
+      </div>
+      <div id="opp-container">
+        <div class="empty-card">暂无历史机会研报。点击右上角「✨ 立即生成今日报告」即可马上扫描过去 24 小时全市场热点与轮动机会。</div>
       </div>
     </main>
 
@@ -199,6 +217,17 @@
           </div>
           <div class="checkbox-row">
             <label><input type="checkbox" id="set-market-only" /> 仅在交易时段内拉取行情（休市跳过）</label>
+          </div>
+          <hr class="divider" />
+          <h4>🧭 每日潜在机会与换仓报告</h4>
+          <div class="form-row-2" style="align-items:center">
+            <div class="checkbox-row" style="margin:0">
+              <label><input type="checkbox" id="set-opp-enabled" /> 每天定时推送全市场机会报告</label>
+            </div>
+            <div class="form-row" style="margin:0">
+              <label>推送时间（日本时间 JST 小时）</label>
+              <input type="number" id="set-opp-hour" min="0" max="23" value="20" />
+            </div>
           </div>
         </section>
 

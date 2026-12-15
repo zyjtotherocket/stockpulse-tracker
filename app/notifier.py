@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from typing import Any, Dict, List, Tuple
@@ -69,14 +70,12 @@ def format_price_alert_html(
         driver = analysis.get("driver_tag", "综合归因")
         exec_sum = analysis.get("executive_summary", "")
         fund_news = analysis.get("fundamental_news") or analysis.get("cause", "")
-        tech_flow = analysis.get("technical_flow") or analysis.get("nature", "")
+        sent_mood = analysis.get("sentiment_mood") or analysis.get("technical_flow") or analysis.get("nature", "")
         macro_peer = analysis.get("macro_peer", "")
         f_base = analysis.get("forecast_base", "")
         f_bull = analysis.get("forecast_bull", "")
         f_bear = analysis.get("forecast_bear", "")
         pos_strat = analysis.get("position_strategy") or analysis.get("watch_point", "")
-        tech = analysis.get("technicals") or {}
-        c_sym = "¥" if currency == "JPY" else "$"
 
         parts = [
             "",
@@ -85,25 +84,11 @@ def format_price_alert_html(
         if exec_sum:
             parts.append(f"🎯 <b>核心结论</b>：{html.escape(str(exec_sum))}")
         if fund_news:
-            parts.append(f"📰 <b>消息与基本面</b>：{html.escape(str(fund_news))}")
-        if tech_flow:
-            parts.append(f"📈 <b>量价技术诊断</b>：{html.escape(str(tech_flow))}")
-
-        # Compact quantitative indicator strip
-        q_bits: List[str] = []
-        if tech.get("rsi14") is not None:
-            q_bits.append(f"RSI(14)={tech['rsi14']}")
-        if tech.get("ma20") is not None:
-            q_bits.append(f"MA20={c_sym}{tech['ma20']}")
-        if tech.get("vol_ratio") is not None:
-            q_bits.append(f"量比={tech['vol_ratio']}x")
-        if tech.get("sup_20d") is not None and tech.get("res_20d") is not None:
-            q_bits.append(f"20日支撑/压力={c_sym}{tech['sup_20d']}~{c_sym}{tech['res_20d']}")
-        if q_bits:
-            parts.append(f"📐 <code>{html.escape(' | '.join(q_bits))}</code>")
-
+            parts.append(f"🏭 <b>行业动态与消息面</b>：{html.escape(str(fund_news))}")
+        if sent_mood:
+            parts.append(f"🌡️ <b>市场情绪与资金博弈</b>：{html.escape(str(sent_mood))}")
         if macro_peer:
-            parts.append(f"🌍 <b>宏观与同业</b>：{html.escape(str(macro_peer))}")
+            parts.append(f"🌍 <b>宏观与同业对照</b>：{html.escape(str(macro_peer))}")
 
         if f_base or f_bull or f_bear:
             parts.append("🔮 <b>未来 1–5 日情景预测</b>：")
@@ -195,6 +180,113 @@ def format_news_digest_html(items: List[Dict[str, Any]], interval_minutes: int) 
         )
 
     return title, "\n".join(lines)
+
+
+def format_opportunity_report_messages(report: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """
+    Format the daily 20:00 JST Opportunity & Rotation report into clean, non-truncated
+    Telegram HTML messages (Part 1: Market Regime + Hot Themes + Rotation; Part 2+: Stock Picks).
+    """
+    title = str(report.get("title") or "🧭 每日潜在机会与换仓研报")
+    messages: List[Tuple[str, str]] = []
+
+    # Part 1: Macro, Sector Flows, Hot Themes & Portfolio Rotation
+    p1_lines = [f"<b>{html.escape(title)}</b>", ""]
+    if report.get("market_regime"):
+        p1_lines.append(f"🌍 <b>24h 市场主线与资金流向</b>\n{html.escape(str(report['market_regime']))}")
+        p1_lines.append("")
+
+    sectors = report.get("sector_snapshot") or []
+    if sectors:
+        top3 = " / ".join(f"{s['label']} {s['change_pct']:+.1f}%" for s in sectors[:3])
+        bot3 = " / ".join(f"{s['label']} {s['change_pct']:+.1f}%" for s in sectors[-3:])
+        p1_lines.append(f"📊 <b>板块领涨</b>：<code>{html.escape(top3)}</code>")
+        p1_lines.append(f"📉 <b>板块承压</b>：<code>{html.escape(bot3)}</code>")
+        p1_lines.append("")
+
+    themes = report.get("hot_themes") or []
+    if themes:
+        p1_lines.append("🔥 <b>核心交易题材拆解</b>")
+        for th in themes[:4]:
+            t_name = th.get("theme", "")
+            t_ana = th.get("analysis", "")
+            p1_lines.append(f"• <b>{html.escape(str(t_name))}</b>：{html.escape(str(t_ana))}")
+        p1_lines.append("")
+
+    if report.get("rotation_advice"):
+        p1_lines.append(f"🔄 <b>针对你当前持仓的换仓与风控建议</b>\n{html.escape(str(report['rotation_advice']))}")
+
+    p1_body = "\n".join(p1_lines).strip()
+    if len(p1_body) > 3950:
+        p1_body = p1_body[:3940] + "\n…"
+    messages.append((title, p1_body))
+
+    # Part 2+: Detailed Opportunity Picks (pack up to ~3600 chars per Telegram message)
+    picks = report.get("opportunities") or []
+    if picks:
+        chunk_lines: List[str] = [f"<b>🎯 精选潜在机会标的（共 {len(picks)} 只，均排除你现有持仓）</b>", ""]
+        for i, p in enumerate(picks, start=1):
+            sym = p.get("symbol", "")
+            name = p.get("name", "")
+            mkt = "🇯🇵日股" if p.get("market") == "JP" else "🇺🇸美股"
+            cur = p.get("currency", "USD")
+            px_str = _fmt_price(p.get("price"), cur)
+            chg = float(p.get("change_pct") or 0.0)
+            chg_s = f"{'+' if chg > 0 else ''}{chg:.2f}%"
+            score = p.get("conviction_score", 80)
+            t = p.get("technicals") or {}
+            q_bits = []
+            if t.get("rsi14") is not None:
+                q_bits.append(f"RSI={t['rsi14']}")
+            if t.get("vol_ratio") is not None:
+                q_bits.append(f"量比={t['vol_ratio']}x")
+            if t.get("ret_5d") is not None:
+                q_bits.append(f"5日={t['ret_5d']:+.1f}%")
+            q_line = f"<code>{html.escape(' | '.join(q_bits))}</code>\n" if q_bits else ""
+
+            card = (
+                f"<b>{i}. {html.escape(sym)}</b> ({html.escape(name)}) · {mkt} · <b>{html.escape(px_str)} ({chg_s})</b>\n"
+                f"🏷️ {html.escape(str(p.get('theme_tag', '')))} ｜ {html.escape(str(p.get('opportunity_type', '')))} ｜ 胜率分 <b>{score}</b>\n"
+                f"{q_line}"
+                f"• <b>为何是今天</b>：{html.escape(str(p.get('why_now', '')))}\n"
+                f"• <b>逻辑与预期差</b>：{html.escape(str(p.get('variant_view', '')))}\n"
+                f"• <b>量价与价位</b>：{html.escape(str(p.get('technical_setup', '')))} "
+                f"（观察区 <code>{html.escape(str(p.get('entry_zone', '-')))}</code> / 目标 <code>{html.escape(str(p.get('target_zone', '-')))}</code> / 证伪止损 <code>{html.escape(str(p.get('stop_loss', '-')))}</code>）\n"
+                f"• <b>反方风险</b>：{html.escape(str(p.get('key_risk', '')))}\n"
+                f"• <b>组合互补</b>：{html.escape(str(p.get('portfolio_fit', '')))}\n"
+            )
+
+            candidate_body = "\n".join(chunk_lines + [card])
+            if len(candidate_body) > 3800 and len(chunk_lines) > 2:
+                messages.append((f"{title}（标的详情）", "\n".join(chunk_lines).strip()))
+                chunk_lines = [f"<b>🎯 精选潜在机会标的（续）</b>", "", card]
+            else:
+                chunk_lines.append(card)
+
+        if chunk_lines:
+            final_body = "\n".join(chunk_lines).strip()
+            if len(final_body) > 3950:
+                final_body = final_body[:3940] + "\n…"
+            messages.append((f"{title}（标的详情）", final_body))
+
+    return messages
+
+
+async def dispatch_opportunity_report(
+    settings: AppSettings,
+    report: Dict[str, Any],
+) -> Tuple[bool, str]:
+    """Send multi-part daily opportunity report cleanly to all configured channels."""
+    parts = format_opportunity_report_messages(report)
+    all_ok = True
+    details: List[str] = []
+    for idx, (part_title, part_html) in enumerate(parts, start=1):
+        ok, detail = await dispatch_notification(settings, part_title, part_html)
+        all_ok = all_ok and ok
+        details.append(f"第{idx}段:{detail}")
+        if idx < len(parts):
+            await asyncio.sleep(0.5)
+    return all_ok, " | ".join(details)
 
 
 def _html_to_plain(html_text: str) -> str:

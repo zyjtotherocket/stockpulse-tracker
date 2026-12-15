@@ -7,13 +7,15 @@ import json
 import logging
 import math
 import re
+import urllib.parse
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
 from app.config import AppSettings
 from app.database import Database
-from app.news_fetcher import fetch_news_for_stock
+from app.news_fetcher import HEADERS, _split_google_news_title, fetch_news_for_stock
 from app.price_fetcher import DEFAULT_HEADERS, parse_yahoo_chart_payload
 
 logger = logging.getLogger("stock_tracker.analyzer")
@@ -45,6 +47,56 @@ PEER_MAP: Dict[str, List[Tuple[str, str]]] = {
     "4188.T": [("4063.T", "信越化学"), ("4005.T", "住友化学")],
     "5332.T": [("5938.T", "LIXIL"), ("1925.T", "大和房屋")],
 }
+
+# Industry & sentiment real-time news queries (24h) tailored to each stock's sector
+INDUSTRY_NEWS_QUERIES: Dict[str, Tuple[str, str]] = {
+    "ANT": ('(AI OR "artificial intelligence" OR OpenAI OR Anthropic OR cloud OR regulation) (stocks OR sentiment OR valuation OR competition) when:1d', "en"),
+    "GOOGL": ('(AI OR search OR "Big Tech" OR cloud OR antitrust OR "digital ads") (stocks OR sentiment OR rotation) when:1d', "en"),
+    "GOOG": ('(AI OR search OR "Big Tech" OR cloud OR antitrust OR "digital ads") (stocks OR sentiment OR rotation) when:1d', "en"),
+    "GGLL": ('(AI OR Google OR "Big Tech" OR cloud OR antitrust) (stocks OR sentiment OR rotation) when:1d', "en"),
+    "SOXL": ('(semiconductor OR "AI chips" OR Nvidia OR TSMC OR Broadcom OR ASML OR tariff OR "export control") stocks when:1d', "en"),
+    "CSCO": ('(networking OR cybersecurity OR "AI infrastructure" OR "enterprise IT" OR cloud) stocks when:1d', "en"),
+    "6902.T": ("(自動車 OR トヨタ OR EV OR 関税 OR 部品 OR 円安) 株 when:1d", "ja"),
+    "4188.T": ("(化学 OR 素材 OR 半導体材料 OR 石油化学 OR 円安) 日本株 when:1d", "ja"),
+    "5332.T": ("(住宅設備 OR 建設 OR 中国経済 OR 米国住宅 OR 消費) 日本株 when:1d", "ja"),
+}
+
+
+async def fetch_industry_sentiment_news(
+    client: httpx.AsyncClient,
+    symbol: str,
+    market: str,
+) -> List[Dict[str, str]]:
+    """Fetch 24h sector/industry news and market sentiment headlines for broader context."""
+    sym = symbol.upper()
+    if sym in INDUSTRY_NEWS_QUERIES:
+        query, lang = INDUSTRY_NEWS_QUERIES[sym]
+    elif market.upper() == "JP":
+        query, lang = ("(日経平均 OR 東証 OR 市場心理 OR 外国人投資家 OR 円安) 株 when:1d", "ja")
+    else:
+        query, lang = ('("stock market" OR "sector rotation" OR "wall street sentiment" OR Fed) stocks when:1d', "en")
+
+    if lang == "ja":
+        url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=ja&gl=JP&ceid=JP:ja"
+    else:
+        url = f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
+
+    items: List[Dict[str, str]] = []
+    try:
+        resp = await client.get(url, headers=HEADERS, timeout=8.0)
+        if resp.status_code != 200 or not resp.text:
+            return items
+        root = ET.fromstring(resp.text)
+        for node in root.findall(".//item")[:8]:
+            raw_title = (node.findtext("title") or "").strip()
+            src_el = node.find("source")
+            src_txt = (src_el.text or "").strip() if src_el is not None and src_el.text else ""
+            title, source = _split_google_news_title(raw_title, src_txt)
+            if title:
+                items.append({"source": source, "title": title})
+    except Exception as exc:
+        logger.debug("Industry news fetch failed for %s: %s", sym, exc)
+    return items
 
 
 async def _fetch_benchmark_one(
@@ -392,15 +444,16 @@ def _build_fallback_analysis(
 
     return {
         "driver_tag": driver_tag,
-        "executive_summary": f"{stock['symbol']} 波动 {pct:+.2f}%，核心属性偏「{driver_tag}」，需结合量能与关键支撑压力位确认延续性。",
+        "executive_summary": f"{stock['symbol']} 波动 {pct:+.2f}%，核心属性偏「{driver_tag}」，需结合行业消息延续性与市场情绪变化判断。",
         "cause": cause,
         "fundamental_news": cause,
+        "sentiment_mood": f"当前同业表现（{peer_text}）与宏观情绪（{bm_text}）分化明显，{_intraday_position_note(quote)}，资金博弈情绪仍偏敏感。",
         "nature": tech_summary,
         "technical_flow": tech_summary,
         "macro_peer": f"宏观基准：{bm_text}；同业对照：{peer_text}。",
         "forecast_base": f"55% 概率在 {c_sym}{lo5} ~ {c_sym}{hi5} 区间震荡消化",
-        "forecast_bull": f"25% 概率放量突破 {c_sym}{res} 压力位开启反弹",
-        "forecast_bear": f"20% 概率跌破 {c_sym}{sup} 支撑位延续下行",
+        "forecast_bull": f"25% 概率在情绪修复后向上测试 {c_sym}{res} 一线",
+        "forecast_bear": f"20% 概率情绪继续恶化并考验 {c_sym}{sup} 支撑位",
         "forecast_summary": forecast_text,
         "watch_point": strategy,
         "position_strategy": strategy,
@@ -435,15 +488,18 @@ async def generate_rapid_price_analysis(
             client, sym, current_price=quote.get("price"), current_volume=quote.get("volume")
         )
         news_task = fetch_news_for_stock(client, stock, max_age_hours=24)
+        ind_news_task = fetch_industry_sentiment_news(client, sym, market)
 
-        ctx_res, tech_res, live_news = await asyncio.gather(
-            ctx_task, tech_task, news_task, return_exceptions=True
+        ctx_res, tech_res, live_news, ind_news = await asyncio.gather(
+            ctx_task, tech_task, news_task, ind_news_task, return_exceptions=True
         )
 
         macros, peers = ctx_res if isinstance(ctx_res, tuple) else ([], [])
         tech = tech_res if isinstance(tech_res, dict) else {}
         if not isinstance(live_news, list):
             live_news = []
+        if not isinstance(ind_news, list):
+            ind_news = []
 
         # Combine freshest 24h headlines + recent high-score DB news for multi-day narrative
         db_news = db.list_news(limit=8, symbol=sym)
@@ -482,6 +538,10 @@ async def generate_rapid_price_analysis(
             f"- [{h['source']} · {h['age']}] {h['title']}" for h in headlines[:8]
         ) or "- 过去 24 小时内未检索到显著突发个股公告"
 
+        ind_news_block = "\n".join(
+            f"- [{h['source']}] {h['title']}" for h in ind_news[:6]
+        ) or "- 暂无额外行业新闻"
+
         # Compute alpha vs primary benchmark
         stock_pct = float(quote.get("change_pct") or 0.0)
         primary_bm = macros[0] if macros else None
@@ -491,77 +551,80 @@ async def generate_rapid_price_analysis(
             else "暂无超额收益对照"
         )
 
+        # Keep technical context concise as reference anchors, NOT the main focus
         tech_lines = (
-            f"趋势形态：{tech.get('trend_label', '未知')} | 日内位置：{_intraday_position_note(quote)}\n"
-            f"均线参考：MA5={c_sym}{tech.get('ma5')} / MA20={c_sym}{tech.get('ma20')} / MA60={c_sym}{tech.get('ma60')}\n"
-            f"动量与波动：RSI(14)={tech.get('rsi14')} | ATR(14)={c_sym}{tech.get('atr14')} ({tech.get('atr_pct')}%) | 量比={tech.get('vol_ratio')}x\n"
-            f"多周期涨跌：5日={tech.get('ret_5d')}% | 20日={tech.get('ret_20d')}% | 60日={tech.get('ret_60d')}%\n"
-            f"关键价位：5日区间 {c_sym}{tech.get('sup_5d')}~{c_sym}{tech.get('res_5d')} | 20日区间 {c_sym}{tech.get('sup_20d')}~{c_sym}{tech.get('res_20d')} | 52周区间 {c_sym}{tech.get('low_52w')}~{c_sym}{tech.get('high_52w')}\n"
-            f"ATR统计未来5日1σ合理波动区间：{c_sym}{tech.get('exp_5d_low')} ~ {c_sym}{tech.get('exp_5d_high')}"
+            f"近期走势：5日 {tech.get('ret_5d')}% / 20日 {tech.get('ret_20d')}%（{tech.get('trend_label', '震荡')}，{_intraday_position_note(quote)}）\n"
+            f"关键锚点价位：近20日支撑 {c_sym}{tech.get('sup_20d')} / 压力 {c_sym}{tech.get('res_20d')} | 量比 {tech.get('vol_ratio')}x | 未来5日统计波幅区间 {c_sym}{tech.get('exp_5d_low')}~{c_sym}{tech.get('exp_5d_high')}"
         )
 
         prompt = (
-            "你是一位顶级买方多策略对冲基金的首席股票研究员与交易策略师。请基于下面提供的完整定量技术指标、"
-            "宏观与同业超额收益对照、最新 24 小时资讯脉络以及投资者真实持仓与仓位占比，撰写一份【深度、扎实、有量化依据的综合分析与未来 1-5 个交易日情景预测】，"
-            "严禁说空洞套话，所有结论必须落到具体数据、相对强弱、逻辑传导与具体价格位！\n\n"
+            "你是一位顶级买方股票研究总监。投资者特别强调：**不要堆砌枯燥的技术指标数字（少提 MA/RSI/ATR 套话）**，"
+            "请把 70% 的笔墨放在【行业与赛道消息传导】、【市场情绪与资金博弈】以及【有逻辑深度的后续情景推演】上，"
+            "技术面只用人话点出关键支撑/压力位作决策锚点即可！\n\n"
             f"【标的概况】{sym} ({stock.get('name', '')}, {market}市场, 币种 {cur})\n"
             f"【实时行情】当前 {c_sym}{quote.get('price')}（昨收 {c_sym}{quote.get('previous_close')}，当日涨跌 {stock_pct:+.2f}%，阶段 {quote.get('market_state')}，触发原因：{reason or '主动深度诊断'}）\n"
-            f"【超额表现】{alpha_str}\n"
-            f"【宏观与风险偏好】{macro_line}\n"
-            f"【核心同业对照】{peer_line}\n"
-            f"【量价与技术面定量数据】\n{tech_lines}\n"
-            f"【用户真实持仓与仓位权重】{pos_ctx['summary']}\n"
-            f"【近 24 小时资讯与事件脉络】\n{news_block}\n\n"
-            "写作要求：\n"
-            "1. 严格基于上述真实数据推演，绝不编造未给出的财报数字或假新闻；若无个股突发公告，需诚实深入分析为何出现独立超额波动或板块/汇率/杠杆联动。\n"
-            "2. 对未来 1-5 个交易日给出明确的【三情景概率预测】（基准/乐观/风险，三者概率之和=100%），每个情景必须给出明确触发条件和具体价格目标/区间（以当前币种标价）。\n"
-            "3. 持仓应对建议必须结合用户实际仓位占比（重仓需强调回撤控制/对冲或分批减仓条件，轻仓杠杆 ETF 需强调波动损耗与严格止损/左侧纪律），给出具体可观察的价格触发位。\n"
-            "请只输出合法 JSON 对象，字段如下：\n"
-            '{"driver_tag": "个股事件驱动"|"大盘板块联动"|"板块杠杆共振"|"汇率宏观驱动"|"技术面破位/反弹"|"流动性情绪波动", '
-            '"executive_summary": "2句核心定性结论：一眼看穿本次波动的本质（Alpha vs Beta）及短期多空胜率倾向", '
-            '"fundamental_news": "2-3句深度归因：拆解消息面/基本面/产业链逻辑，说明催化是一次性情绪还是持续性逻辑变化", '
-            '"technical_flow": "2-3句量价与技术诊断：明确引用 MA5/MA20/MA60、RSI(14)、量比、多周期趋势和日内承接力", '
-            '"macro_peer": "1-2句宏观与同业对比：结合 VIX/美债/费半或日元汇率与核心同业表现，判断外部环境顺风还是逆风", '
-            '"forecast_base": "基准情景(XX%概率)：未来1-5日预期走势、目标价格区间与核心逻辑", '
-            '"forecast_bull": "乐观情景(XX%概率)：触发条件（具体价位或事件）及上方压力/反弹目标位", '
-            '"forecast_bear": "风险情景(XX%概率)：触发条件（跌破具体支撑位或利空扩散）及下方防线/风险区间", '
-            '"position_strategy": "2-3句针对用户当前持仓成本与仓位占比的操作与风控预案（具体观察位、何时观望/何时警惕减仓或分批承接）"}'
+            f"【相对强弱】{alpha_str}\n"
+            f"【宏观风向】{macro_line}\n"
+            f"【同业资金对照】{peer_line}\n"
+            f"【所在行业/赛道 24h 最新动态】\n{ind_news_block}\n"
+            f"【个股近 24h 消息与事件脉络】\n{news_block}\n"
+            f"【极简价位参考】\n{tech_lines}\n"
+            f"【用户持仓与仓位权重】{pos_ctx['summary']}\n\n"
+            "写作要求（极其重要）：\n"
+            "1. **拒绝纯技术指标罗列**：严禁把篇幅浪费在报 MA5/MA20/MA60/RSI/ATR 数值上；重点解读「行业发生了什么」「市场现在在担心/炒作什么叙事」「资金是从哪流出流向哪」「机构与散户的情绪是否走到极端」。\n"
+            "2. **绝不编造未给出的假新闻或假财报数字**；若个股无独立公告，深入结合【行业 24h 动态】和【同业强弱】解释赛道情绪如何传导到该标的。\n"
+            "3. **三情景预测**（基准/乐观/风险，概率之和=100%）：以**事件催化与情绪拐点**为核心驱动逻辑，顺带标明关键价格锚点即可。\n"
+            "4. **持仓策略**：结合用户真实持仓占比与盈亏，给出具体、有建设性的情绪面/消息面观察信号和应对预案。\n"
+            "请只输出合法 JSON 对象：\n"
+            '{"driver_tag": "行业叙事切换"|"个股事件驱动"|"市场情绪宣泄"|"板块资金轮动"|"汇率宏观驱动"|"估值与筹码博弈", '
+            '"executive_summary": "2句核心结论：用人话讲透这波波动的真实驱动叙事，以及当前市场情绪处于什么阶段", '
+            '"fundamental_news": "3句行业与消息面深度归因：把【所在行业动态】和【个股消息】串成清晰因果链，判断属于短期情绪噪声还是中期基本面/竞争格局变化", '
+            '"sentiment_mood": "2-3句市场情绪与资金博弈分析：结合VIX、同业分化、量能活跃度与盘面承接，判断市场是在恐慌杀跌、筹码松动、获利了结还是资金抢筹分歧", '
+            '"macro_peer": "1-2句同业与宏观环境对照：说明外部环境和竞争对手表现对该股是顺风还是逆风", '
+            '"forecast_base": "基准情景(XX%概率)：未来1-5日情绪与资金演变路径及预期震荡区间", '
+            '"forecast_bull": "乐观情景(XX%概率)：什么行业消息或情绪拐点能触发反转，上方看哪一线", '
+            '"forecast_bear": "风险情景(XX%概率)：什么利空发酵或情绪踩踏会打破平衡，下方防线在哪", '
+            '"position_strategy": "2-3句针对用户当前仓位占比与浮盈亏的务实建议（盯什么消息/情绪指标，以及关键价位应对纪律）"}'
         )
 
         try:
             llm_data: Optional[Dict[str, Any]] = None
             if provider == "gemini":
-                primary_model = settings.llm_model or "gemini-3.5-flash-lite"
-                candidate_models = [primary_model, primary_model]
-                if primary_model != "gemini-3.5-flash":
-                    candidate_models.append("gemini-3.5-flash")
+                primary_model = settings.llm_model or "gemini-3.5-flash"
+                candidate_models = []
+                for m in (primary_model, "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"):
+                    if m and m not in candidate_models:
+                        candidate_models.append(m)
 
                 for idx, model in enumerate(candidate_models):
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-                    resp = await client.post(
-                        url,
-                        params={"key": api_key},
-                        json={
-                            "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {
-                                "temperature": 0.2,
-                                "responseMimeType": "application/json",
+                    try:
+                        resp = await client.post(
+                            url,
+                            params={"key": api_key},
+                            json={
+                                "contents": [{"parts": [{"text": prompt}]}],
+                                "generationConfig": {
+                                    "temperature": 0.2,
+                                    "responseMimeType": "application/json",
+                                },
                             },
-                        },
-                        timeout=24.0,
-                    )
-                    if resp.status_code == 200:
-                        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                        llm_data = _extract_json(text)
-                        break
-                    logger.warning(
-                        "Gemini deep analysis (%s) HTTP %s: %s",
-                        model,
-                        resp.status_code,
-                        resp.text[:160],
-                    )
-                    if resp.status_code in {429, 500, 502, 503, 504} and idx + 1 < len(candidate_models):
-                        await asyncio.sleep(1.5)
+                            timeout=35.0,
+                        )
+                        if resp.status_code == 200:
+                            text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                            llm_data = _extract_json(text)
+                            break
+                        logger.warning(
+                            "Gemini deep analysis (%s) HTTP %s: %s",
+                            model,
+                            resp.status_code,
+                            resp.text[:160],
+                        )
+                    except Exception as exc:
+                        logger.warning("Gemini deep analysis (%s) error: %s", model, exc)
+                    if idx + 1 < len(candidate_models):
+                        await asyncio.sleep(1.0)
                         continue
                     break
             elif provider == "openai":
@@ -590,13 +653,14 @@ async def generate_rapid_price_analysis(
                 f_bear = str(llm_data.get("forecast_bear") or fallback["forecast_bear"]).strip()
                 pos_strat = str(llm_data.get("position_strategy") or fallback["position_strategy"]).strip()
                 fund_news = str(llm_data.get("fundamental_news") or fallback["fundamental_news"]).strip()
-                tech_flow = str(llm_data.get("technical_flow") or fallback["technical_flow"]).strip()
+                sent_mood = str(llm_data.get("sentiment_mood") or fallback["sentiment_mood"]).strip()
 
                 return {
                     "driver_tag": str(llm_data.get("driver_tag") or fallback["driver_tag"]).strip(),
                     "executive_summary": str(llm_data.get("executive_summary")).strip(),
                     "fundamental_news": fund_news,
-                    "technical_flow": tech_flow,
+                    "sentiment_mood": sent_mood,
+                    "technical_flow": sent_mood,
                     "macro_peer": str(llm_data.get("macro_peer") or fallback["macro_peer"]).strip(),
                     "forecast_base": f_base,
                     "forecast_bull": f_bull,
@@ -605,10 +669,11 @@ async def generate_rapid_price_analysis(
                     "position_strategy": pos_strat,
                     # Backward-compatible summary fields
                     "cause": fund_news,
-                    "nature": tech_flow,
+                    "nature": sent_mood,
                     "watch_point": pos_strat,
                     "benchmarks_summary": macro_line,
                     "peers_summary": peer_line,
+                    "industry_headlines": ind_news[:5],
                     "technicals": tech,
                     "position": pos_ctx,
                     "used_llm": "true",

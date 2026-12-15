@@ -12,15 +12,17 @@ import httpx
 
 from app.alert_engine import commit_price_alert_state, evaluate_price_alert
 from app.database import Database
-from app.market_hours import get_market_status
+from app.market_hours import JP_TZ, get_market_status
 from app.news_fetcher import fetch_news_for_stock
 from app.news_filter import assign_push_tier, evaluate_news_item, is_similar_title, score_with_rules
 from app.notifier import (
     dispatch_notification,
+    dispatch_opportunity_report,
     format_news_alert_html,
     format_news_digest_html,
     format_price_alert_html,
 )
+from app.opportunity_scanner import generate_daily_opportunity_report
 from app.price_analyzer import generate_rapid_price_analysis
 from app.price_fetcher import fetch_all_quotes, fetch_all_sparklines, fetch_usdjpy_rate
 
@@ -33,6 +35,7 @@ class MonitorScheduler:
         self._stop_event = asyncio.Event()
         self._price_task: Optional[asyncio.Task] = None
         self._news_task: Optional[asyncio.Task] = None
+        self._opp_task: Optional[asyncio.Task] = None
         self._live_task: Optional[asyncio.Task] = None
         self._live_subscribers: Set[asyncio.Queue] = set()
         self._in_flight_alerts: Set[str] = set()
@@ -40,6 +43,7 @@ class MonitorScheduler:
         self._last_fx_sync: float = 0.0
         self._price_lock = asyncio.Lock()
         self._news_lock = asyncio.Lock()
+        self._opp_lock = asyncio.Lock()
 
         self.last_price_refresh: Optional[str] = None
         self.last_news_refresh: Optional[str] = None
@@ -56,11 +60,12 @@ class MonitorScheduler:
         self.started_at = datetime.now(timezone.utc).isoformat()
         self._price_task = asyncio.create_task(self._price_loop(), name="price-monitor")
         self._news_task = asyncio.create_task(self._news_loop(), name="news-monitor")
+        self._opp_task = asyncio.create_task(self._opportunity_loop(), name="opportunity-daily")
         logger.info("Background monitor scheduler started.")
 
     async def stop(self) -> None:
         self._stop_event.set()
-        for task in (self._price_task, self._news_task, self._live_task):
+        for task in (self._price_task, self._news_task, self._opp_task, self._live_task):
             if task and not task.done():
                 task.cancel()
                 try:
@@ -272,6 +277,62 @@ class MonitorScheduler:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
             except asyncio.TimeoutError:
                 pass
+
+    async def _opportunity_loop(self) -> None:
+        """Daily scheduler firing the 24h Opportunity & Rotation report at 20:00 JST."""
+        await asyncio.sleep(8.0)
+        while not self._stop_event.is_set():
+            try:
+                settings = self.db.get_settings()
+                if settings.opportunity_report_enabled:
+                    now_jst = datetime.now(JP_TZ)
+                    today_jst = now_jst.strftime("%Y-%m-%d")
+                    last_sent_date = self.db.get_meta("last_opportunity_report_date", "")
+                    # Trigger cleanly inside the target JST hour (default 20:00-20:59 JST) once per day
+                    if now_jst.hour == settings.opportunity_report_hour_jst and last_sent_date != today_jst:
+                        logger.info("Triggering scheduled %02d:00 JST daily opportunity report.", settings.opportunity_report_hour_jst)
+                        await self.run_opportunity_report(push_telegram=True)
+            except Exception as exc:
+                logger.exception("Opportunity daily loop error: %s", exc)
+
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=60.0)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run_opportunity_report(self, push_telegram: bool = True) -> Dict[str, Any]:
+        """Generate the 24h market opportunity & rotation report, persist it, and optionally push to Telegram."""
+        async with self._opp_lock:
+            settings = self.db.get_settings()
+            report = await generate_daily_opportunity_report(self.db, settings)
+            delivered = False
+            detail = "仅生成并保存到控制台（未推送 Telegram）"
+
+            if push_telegram:
+                delivered, detail = await dispatch_opportunity_report(settings, report)
+                self.db.record_alert(
+                    alert_type="OPPORTUNITY",
+                    symbol=",".join(p["symbol"] for p in (report.get("opportunities") or [])[:4])[:32] or "RADAR",
+                    title=str(report.get("title") or "每日潜在机会研报"),
+                    message=str(report.get("market_regime") or "") + "\n" + str(report.get("rotation_advice") or ""),
+                    delivered=delivered,
+                    delivery_detail=detail,
+                )
+                if delivered:
+                    self.db.set_meta("last_opportunity_report_date", str(report.get("report_date_jst") or ""))
+
+            report_id = self.db.insert_opportunity_report(
+                report,
+                delivered=delivered,
+                delivery_detail=detail,
+            )
+            return {
+                "ok": True,
+                "report_id": report_id,
+                "delivered": delivered,
+                "delivery_detail": detail,
+                "report": report,
+            }
 
     async def refresh_prices(self, force: bool = True) -> Dict[str, Any]:
         """Fetch latest prices for enabled watchlist stocks and fire ±3% alerts."""

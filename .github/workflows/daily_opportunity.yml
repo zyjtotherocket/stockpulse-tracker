@@ -1,0 +1,38 @@
+name: StockPulse Daily Opportunity Report (20:00 JST)
+
+on:
+  schedule:
+    # 11:00 UTC = 20:00 JST (Japan Standard Time) every day
+    - cron: '0 11 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: stockpulse-daily-opportunity
+  cancel-in-progress: false
+
+jobs:
+  opportunity-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate & push 24h Opportunity & Rotation Report
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          PORTFOLIO_JSON: ${{ secrets.PORTFOLIO_JSON }}
+        run: python cloud_opportunity.py

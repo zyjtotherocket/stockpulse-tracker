@@ -409,8 +409,11 @@ async def _call_llm_scorer(
 
     try:
         if provider == "gemini":
-            model = settings.llm_model or "gemini-3.5-flash-lite"
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            primary_model = settings.llm_model or "gemini-3.5-flash"
+            candidates = []
+            for m in (primary_model, "gemini-3.1-flash-lite", "gemini-3.5-flash"):
+                if m and m not in candidates:
+                    candidates.append(m)
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
@@ -418,18 +421,22 @@ async def _call_llm_scorer(
                     "responseMimeType": "application/json",
                 },
             }
-            resp = await client.post(
-                url,
-                params={"key": api_key},
-                json=payload,
-                timeout=20.0,
-            )
-            if resp.status_code != 200:
-                logger.warning("Gemini API returned %s: %s", resp.status_code, resp.text[:200])
-                return None
-            body = resp.json()
-            text = body["candidates"][0]["content"]["parts"][0]["text"]
-            return _extract_json_block(text)
+            for model in candidates:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                resp = await client.post(
+                    url,
+                    params={"key": api_key},
+                    json=payload,
+                    timeout=20.0,
+                )
+                if resp.status_code == 200:
+                    body = resp.json()
+                    text = body["candidates"][0]["content"]["parts"][0]["text"]
+                    return _extract_json_block(text)
+                logger.warning("Gemini news filter (%s) returned %s: %s", model, resp.status_code, resp.text[:160])
+                if resp.status_code not in {429, 500, 502, 503, 504}:
+                    break
+            return None
 
         if provider == "openai":
             url = f"{settings.llm_base_url}/chat/completions"

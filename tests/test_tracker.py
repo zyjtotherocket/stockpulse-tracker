@@ -13,7 +13,7 @@ from app.database import Database
 from app.main import create_app
 from app.market_hours import get_market_status, infer_market, normalize_symbol
 from app.news_filter import assign_push_tier, is_similar_title, score_with_rules
-from app.notifier import format_news_digest_html, format_price_alert_html
+from app.notifier import format_news_digest_html, format_opportunity_report_messages, format_price_alert_html
 from app.price_fetcher import parse_yahoo_chart_payload
 
 
@@ -269,7 +269,7 @@ def test_news_filter_distinguishes_high_signal_from_spam():
     assert "综合深度分析与预测（板块杠杆共振）" in p_body
     assert "未来 1–5 日情景预测" in p_body
     assert "持仓策略与观察位" in p_body
-    assert "RSI(14)=32.5" in p_body
+    assert "市场情绪与资金博弈" in p_body
 
     title, body = format_news_digest_html(
         [{"symbol": "ANT", "category": "确切消息", "sentiment": "利空", "final_score": 76, "ai_summary": "测试汇总摘要", "url": "https://example.com"}],
@@ -315,3 +315,43 @@ def test_fastapi_endpoints_crud(tmp_path: Path):
         html_resp = client.get("/")
         assert html_resp.status_code == 200
         assert "StockPulse" in html_resp.text
+
+        # Opportunity reports endpoint & Telegram multi-part formatter
+        opp_resp = client.get("/api/opportunities")
+        assert opp_resp.status_code == 200
+        assert opp_resp.json()["items"] == []
+
+        msgs = format_opportunity_report_messages(
+            {
+                "report_date_jst": "2026-12-15",
+                "title": "🧭 2026-12-15 每日潜在机会与换仓研报（精选 3 只）",
+                "market_regime": "科技回调、公用事业与防御板块吸金。",
+                "sector_snapshot": [{"symbol": "XLU", "label": "公用事业", "change_pct": 0.81}],
+                "hot_themes": [{"theme": "防御轮动", "analysis": "资金从高估值科技流向电力公用事业。"}],
+                "opportunities": [
+                    {
+                        "symbol": "NEE",
+                        "name": "NextEra Energy",
+                        "market": "US",
+                        "price": 82.5,
+                        "change_pct": 2.4,
+                        "currency": "USD",
+                        "theme_tag": "AI电力/公用事业",
+                        "opportunity_type": "资金轮动领涨",
+                        "conviction_score": 86,
+                        "why_now": "公用事业板块逆势领涨，资金避险切换。",
+                        "variant_view": "兼顾防御现金流与数据中心用电长期增长。",
+                        "technical_setup": "放量站上MA20。",
+                        "entry_zone": "$80-$83",
+                        "target_zone": "$90-$94",
+                        "stop_loss": "$77",
+                        "key_risk": "长端美债收益率大幅飙升压制估值。",
+                        "portfolio_fit": "对冲当前科技高仓位。",
+                    }
+                ],
+                "rotation_advice": "适当分散单一科技集中度。",
+            }
+        )
+        assert len(msgs) >= 2
+        assert "NEE" in msgs[1][1]
+        assert "防御轮动" in msgs[0][1]

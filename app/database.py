@@ -132,6 +132,18 @@ class Database:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS opportunity_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    report_date_jst TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    report_json TEXT NOT NULL,
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    delivery_detail TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_opp_created ON opportunity_reports(created_at DESC);
                 """
             )
             # Safe schema migration for existing DBs
@@ -496,3 +508,44 @@ class Database:
                 params,
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ---------------- Daily Opportunity Reports ----------------
+    def insert_opportunity_report(
+        self,
+        report: Dict[str, Any],
+        delivered: bool = False,
+        delivery_detail: str = "",
+    ) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO opportunity_reports (
+                    report_date_jst, title, report_json, delivered, delivery_detail, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(report.get("report_date_jst") or ""),
+                    str(report.get("title") or "每日潜在机会研报"),
+                    json.dumps(report, ensure_ascii=False),
+                    1 if delivered else 0,
+                    delivery_detail,
+                    utc_now_iso(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_opportunity_reports(self, limit: int = 14) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM opportunity_reports ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["report"] = json.loads(d.pop("report_json"))
+                except Exception:
+                    d["report"] = {}
+                out.append(d)
+            return out

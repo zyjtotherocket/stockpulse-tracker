@@ -651,6 +651,85 @@ code {
 .am-scen-bear { background: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.35); }
 .am-scen-title { font-weight: 700; margin-bottom: 5px; font-size: 12px; }
 
+/* Daily Opportunity Discovery Tab */
+.opp-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sector-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 8px;
+}
+.sector-pill {
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border);
+}
+.sector-pill.up { background: var(--up-bg); border-color: rgba(16, 185, 129, 0.4); color: #6ee7b7; }
+.sector-pill.down { background: var(--down-bg); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
+
+.opp-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+@media (max-width: 920px) {
+  .opp-cards-grid { grid-template-columns: 1fr; }
+}
+
+.opp-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--primary);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.opp-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+.opp-levels {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.opp-lvl {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  font-size: 12px;
+}
+.opp-lvl span { display: block; font-size: 10.5px; color: var(--muted); margin-bottom: 2px; }
+.opp-lvl strong { font-size: 12px; font-variant-numeric: tabular-nums; }
+.opp-block {
+  font-size: 13px;
+  line-height: 1.6;
+  color: #dbeafe;
+}
+.opp-block strong { color: #93c5fd; }
+.opp-risk {
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #fecaca;
+}
+
 .modal-header {
   display: flex;
   justify-content: space-between;

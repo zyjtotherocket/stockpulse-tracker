@@ -9,6 +9,7 @@ const state = {
   lastPrices: {},
   liveConnected: false,
   eventSource: null,
+  oppHistory: [],
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -402,30 +403,19 @@ window.quickAnalyze = async function (symbol) {
 
     titleEl.textContent = `📊 ${symbol} 深度分析 · ${a.driver_tag || "综合归因"} (${fmtPrice(q.price, cur)} ${pct})`;
     bodyEl.innerHTML = `
-      <div class="am-metrics">
-        <div class="am-metric"><span>趋势形态</span><strong>${escHtml(t.trend_label || "-")}</strong></div>
-        <div class="am-metric"><span>RSI(14) / 量比</span><strong>${t.rsi14 ?? "-"} / ${t.vol_ratio != null ? t.vol_ratio + "x" : "-"}</strong></div>
-        <div class="am-metric"><span>均线 MA5 / MA20</span><strong>${fmtPrice(t.ma5, cur)} / ${fmtPrice(t.ma20, cur)}</strong></div>
-        <div class="am-metric"><span>多周期 5日 / 20日</span><strong>${fmtRet(t.ret_5d)} / ${fmtRet(t.ret_20d)}</strong></div>
-        <div class="am-metric"><span>20日支撑 / 压力</span><strong>${fmtPrice(t.sup_20d, cur)} ~ ${fmtPrice(t.res_20d, cur)}</strong></div>
-        <div class="am-metric"><span>ATR(14) 日均波幅</span><strong>${fmtPrice(t.atr14, cur)} (${t.atr_pct ?? "-"}%)</strong></div>
-        <div class="am-metric"><span>52周区间</span><strong>${fmtPrice(t.low_52w, cur)} ~ ${fmtPrice(t.high_52w, cur)}</strong></div>
-        <div class="am-metric"><span>你的仓位状态</span><strong>${escHtml(a.position?.has_position ? `${a.position.weight_pct}% (${a.position.weight_tier})` : "仅观察")}</strong></div>
-      </div>
-
       <div class="am-section am-highlight">
         <h4>🎯 核心定性结论</h4>
         <div>${escHtml(a.executive_summary || "-")}</div>
       </div>
 
       <div class="am-section">
-        <h4>📰 消息面与基本面深度归因</h4>
+        <h4>🏭 行业动态与消息面深度归因</h4>
         <div>${escHtml(a.fundamental_news || a.cause || "-")}</div>
       </div>
 
       <div class="am-section">
-        <h4>📈 量价与技术面诊断</h4>
-        <div>${escHtml(a.technical_flow || a.nature || "-")}</div>
+        <h4>🌡️ 市场情绪与资金博弈</h4>
+        <div>${escHtml(a.sentiment_mood || a.technical_flow || a.nature || "-")}</div>
       </div>
 
       <div class="am-section">
@@ -455,6 +445,13 @@ window.quickAnalyze = async function (symbol) {
       <div class="am-section">
         <h4>🛡️ 持仓策略与关键风控位</h4>
         <div>${escHtml(a.position_strategy || a.watch_point || "-")}</div>
+      </div>
+
+      <div class="am-metrics">
+        <div class="am-metric"><span>近期趋势</span><strong>${escHtml(t.trend_label || "-")}</strong></div>
+        <div class="am-metric"><span>5日 / 20日涨跌</span><strong>${fmtRet(t.ret_5d)} / ${fmtRet(t.ret_20d)}</strong></div>
+        <div class="am-metric"><span>20日支撑 / 压力</span><strong>${fmtPrice(t.sup_20d, cur)} ~ ${fmtPrice(t.res_20d, cur)}</strong></div>
+        <div class="am-metric"><span>你的仓位状态</span><strong>${escHtml(a.position?.has_position ? `${a.position.weight_pct}% (${a.position.weight_tier})` : "仅观察")}</strong></div>
       </div>
     `;
   } catch (err) {
@@ -531,6 +528,174 @@ window.removeStock = async function (symbol) {
     showToast(err.message, true);
   }
 };
+
+// ---------------- Daily Opportunity Discovery ----------------
+async function loadOpportunities() {
+  try {
+    const data = await api("/api/opportunities?limit=14");
+    state.oppHistory = data.items || [];
+    const sel = $("#opp-history-select");
+    if (state.oppHistory.length > 1) {
+      sel.style.display = "inline-block";
+      sel.innerHTML = state.oppHistory
+        .map(
+          (item, i) =>
+            `<option value="${i}">${escHtml(item.report_date_jst)} (${fmtTime(item.created_at)})${item.delivered ? " ✓已推" : ""}</option>`
+        )
+        .join("");
+    } else {
+      sel.style.display = "none";
+    }
+
+    if (state.oppHistory.length) {
+      renderOpportunityReport(state.oppHistory[0]);
+    } else {
+      $("#opp-container").innerHTML = `<div class="empty-card">暂无历史机会研报。点击右上角「✨ 立即生成今日报告」即可马上扫描过去 24 小时全市场热点与轮动机会。</div>`;
+    }
+  } catch (err) {
+    showToast(`加载机会研报失败: ${err.message}`, true);
+  }
+}
+
+function renderOpportunityReport(record) {
+  const r = record.report || {};
+  const sectors = r.sector_snapshot || [];
+  const themes = r.hot_themes || [];
+  const picks = r.opportunities || [];
+
+  const sectorHtml = sectors.length
+    ? `<div class="sector-strip">${sectors
+        .map(
+          (s) =>
+            `<span class="sector-pill ${s.change_pct >= 0 ? "up" : "down"}">${escHtml(s.label)} ${escHtml(s.symbol)} ${s.change_pct > 0 ? "+" : ""}${Number(s.change_pct).toFixed(2)}%</span>`
+        )
+        .join("")}</div>`
+    : "";
+
+  const themesHtml = themes.length
+    ? `<div class="am-section"><h4>🔥 近 24 小时核心交易热点与题材持续性</h4>${themes
+        .map(
+          (t) =>
+            `<div style="margin-bottom:6px"><strong>• ${escHtml(t.theme)}</strong>：${escHtml(t.analysis)}</div>`
+        )
+        .join("")}</div>`
+    : "";
+
+  const picksHtml = picks
+    .map((p) => {
+      const cur = p.currency || (p.market === "JP" ? "JPY" : "USD");
+      const chg = Number(p.change_pct || 0);
+      const chgBadge = chg >= 0 ? "badge-up" : "badge-down";
+      const t = p.technicals || {};
+      const techStrip = [
+        t.rsi14 != null ? `RSI(14)=${t.rsi14}` : null,
+        t.vol_ratio != null ? `量比=${t.vol_ratio}x` : null,
+        t.ret_5d != null ? `5日=${t.ret_5d > 0 ? "+" : ""}${t.ret_5d}%` : null,
+        t.ret_20d != null ? `20日=${t.ret_20d > 0 ? "+" : ""}${t.ret_20d}%` : null,
+        t.ma20 != null ? `MA20=${fmtPrice(t.ma20, cur)}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+      return `
+        <article class="opp-card">
+          <div class="opp-card-head">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:17px">${escHtml(p.symbol)}</strong>
+                <span class="badge ${p.market === "JP" ? "badge-jp" : "badge-us"}">${p.market === "JP" ? "🇯🇵 日股" : "🇺🇸 美股"}</span>
+                <span class="badge badge-purple">${escHtml(p.opportunity_type || "机会")}</span>
+                <span class="badge badge-warn">胜率分 ${p.conviction_score ?? 80}</span>
+              </div>
+              <div class="sym-name" style="margin-top:4px">${escHtml(p.name || "")} · 题材：${escHtml(p.theme_tag || "-")}</div>
+            </div>
+            <div style="text-align:right">
+              <div style="font-size:16px;font-weight:700">${fmtPrice(p.price, cur)}</div>
+              <span class="badge ${chgBadge}">${chg > 0 ? "+" : ""}${chg.toFixed(2)}%</span>
+            </div>
+          </div>
+
+          ${techStrip ? `<div style="font-size:11.5px;color:#8ea0bc;font-family:ui-monospace,monospace">${escHtml(techStrip)}</div>` : ""}
+
+          <div class="opp-levels">
+            <div class="opp-lvl"><span>观察介入区</span><strong style="color:#93c5fd">${escHtml(p.entry_zone || "-")}</strong></div>
+            <div class="opp-lvl"><span>1-4周目标位</span><strong style="color:#34d399">${escHtml(p.target_zone || "-")}</strong></div>
+            <div class="opp-lvl"><span>逻辑证伪/止损</span><strong style="color:#f87171">${escHtml(p.stop_loss || "-")}</strong></div>
+          </div>
+
+          <div class="opp-block"><strong>📌 为何是今天（24h催化）：</strong>${escHtml(p.why_now || "-")}</div>
+          <div class="opp-block"><strong>💡 核心逻辑与预期差：</strong>${escHtml(p.variant_view || "-")}</div>
+          <div class="opp-block"><strong>📈 量价结构：</strong>${escHtml(p.technical_setup || "-")}</div>
+          <div class="opp-block"><strong>🔄 组合互补/换仓价值：</strong>${escHtml(p.portfolio_fit || "-")}</div>
+          <div class="opp-risk"><strong>⚠️ 最大反方风险：</strong>${escHtml(p.key_risk || "-")}</div>
+
+          <div style="display:flex;justify-content:flex-end;margin-top:auto">
+            <button class="btn btn-secondary btn-sm" onclick="addOpportunityToWatchlist('${escHtml(p.symbol)}','${escHtml(p.market)}','${escHtml(p.name || "")}')">+ 加入自选监控</button>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+
+  $("#opp-container").innerHTML = `
+    <div class="opp-stack">
+      <div class="am-section am-highlight">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+          <h4 style="margin:0;font-size:15px">${escHtml(r.title || record.title)}</h4>
+          <span class="feed-meta">生成于 ${fmtDateTime(record.created_at)} · ${record.delivered ? "✅ 已推送 Telegram" : "📋 仅保存于面板"}</span>
+        </div>
+        <div>${escHtml(r.market_regime || "-")}</div>
+        ${sectorHtml}
+      </div>
+
+      ${themesHtml}
+
+      <div class="opp-cards-grid">${picksHtml}</div>
+
+      <div class="am-section">
+        <h4>🔄 针对你当前持仓结构的换仓与再平衡建议</h4>
+        <div>${escHtml(r.rotation_advice || "-")}</div>
+      </div>
+    </div>
+  `;
+}
+
+window.addOpportunityToWatchlist = async function (symbol, market, name) {
+  try {
+    await api("/api/watchlist", {
+      method: "POST",
+      body: JSON.stringify({ symbol, market, name }),
+    });
+    showToast(`✅ 已将 ${symbol} 加入你的自选监控列表`);
+    loadDashboard();
+  } catch (err) {
+    showToast(`添加失败: ${err.message}`, true);
+  }
+};
+
+async function triggerOpportunityReport(pushTelegram) {
+  const btn1 = $("#btn-gen-opp");
+  const btn2 = $("#btn-gen-opp-push");
+  btn1.disabled = true;
+  btn2.disabled = true;
+  $("#opp-container").innerHTML = `<div class="empty-card">⏳ 正在扫描全市场 24 小时宏观、10 大行业 ETF 资金流、Yahoo 领涨/活跃/超跌榜单与美日催化新闻，并对候选标的进行逐只量化核验（约需 15–25 秒）...</div>`;
+  try {
+    const res = await api(`/api/opportunities/generate?push_telegram=${pushTelegram}`, { method: "POST" });
+    showToast(
+      pushTelegram
+        ? (res.delivered ? "✅ 每日机会研报已生成并推送到 Telegram！" : `已生成但推送异常: ${res.delivery_detail}`)
+        : "✅ 24h 全市场机会研报已生成！",
+      pushTelegram && !res.delivered
+    );
+    await loadOpportunities();
+  } catch (err) {
+    showToast(`生成失败: ${err.message}`, true);
+    loadOpportunities();
+  } finally {
+    btn1.disabled = false;
+    btn2.disabled = false;
+  }
+}
 
 // ---------------- News & Rumors ----------------
 async function loadNews() {
@@ -626,6 +791,8 @@ async function loadAlerts() {
             ? "重磅即时资讯"
             : a.alert_type === "DIGEST"
             ? "定时精选速报"
+            : a.alert_type === "OPPORTUNITY"
+            ? "每日机会研报"
             : "系统测试";
         const plainBody = String(a.message || "")
           .replace(/<[^>]+>/g, "")
@@ -673,6 +840,8 @@ async function loadSettings() {
     $("#set-step").value = s.alert_step_pct;
     $("#set-ext-hours").checked = !!s.include_extended_hours;
     $("#set-market-only").checked = !!s.market_hours_only;
+    $("#set-opp-enabled").checked = s.opportunity_report_enabled !== false;
+    $("#set-opp-hour").value = s.opportunity_report_hour_jst ?? 20;
 
     $("#set-llm-provider").value = s.llm_provider || "none";
     $("#set-llm-model").value = s.llm_model || "gemini-3.5-flash-lite";
@@ -702,6 +871,8 @@ async function saveSettings(e) {
     alert_step_pct: parseFloat($("#set-step").value) || 4.0,
     include_extended_hours: $("#set-ext-hours").checked,
     market_hours_only: $("#set-market-only").checked,
+    opportunity_report_enabled: $("#set-opp-enabled").checked,
+    opportunity_report_hour_jst: parseInt($("#set-opp-hour").value, 10) ?? 20,
     llm_provider: $("#set-llm-provider").value,
     llm_model: $("#set-llm-model").value.trim(),
     llm_api_key: $("#set-llm-key").value.trim(),
@@ -744,10 +915,18 @@ function initEvents() {
       const tab = btn.dataset.tab;
       state.activeTab = tab;
       $(`#panel-${tab}`).classList.add("active");
+      if (tab === "opportunities") loadOpportunities();
       if (tab === "news") loadNews();
       if (tab === "alerts") loadAlerts();
       if (tab === "settings") loadSettings();
     });
+  });
+
+  $("#btn-gen-opp").addEventListener("click", () => triggerOpportunityReport(false));
+  $("#btn-gen-opp-push").addEventListener("click", () => triggerOpportunityReport(true));
+  $("#opp-history-select").addEventListener("change", (e) => {
+    const rec = state.oppHistory[Number(e.target.value)];
+    if (rec) renderOpportunityReport(rec);
   });
 
   // Market filter chips

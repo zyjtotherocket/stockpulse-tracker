@@ -72,6 +72,8 @@ class UpdateSettingsRequest(BaseModel):
     llm_api_key: Optional[str] = None
     llm_model: Optional[str] = None
     llm_base_url: Optional[str] = None
+    opportunity_report_enabled: Optional[bool] = None
+    opportunity_report_hour_jst: Optional[int] = None
 
 
 class DetectTelegramRequest(BaseModel):
@@ -375,6 +377,15 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
     @app.post("/api/news/flush-digest")
     async def flush_news_digest():
         return await scheduler.flush_digest_now()
+
+    @app.get("/api/opportunities")
+    async def list_opportunities(limit: int = Query(default=14, ge=1, le=50)):
+        items = db.list_opportunity_reports(limit=limit)
+        return {"items": items, "latest": items[0] if items else None}
+
+    @app.post("/api/opportunities/generate")
+    async def generate_opportunity_now(push_telegram: bool = Query(default=False)):
+        return await scheduler.run_opportunity_report(push_telegram=push_telegram)
 
     @app.get("/api/news")
     async def list_news(
