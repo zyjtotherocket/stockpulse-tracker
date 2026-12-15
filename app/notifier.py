@@ -24,6 +24,27 @@ def _fmt_price(price: Any, currency: str) -> str:
     return f"${val:,.2f}"
 
 
+def _fmt_fundamental_strip(fund: Dict[str, Any] | None, currency: str) -> str:
+    """Compact 1-line verified financial & valuation strip for Telegram cards."""
+    if not fund:
+        return ""
+    cs = "¥" if currency == "JPY" else "$"
+    bits: List[str] = []
+    if fund.get("revenue_growth"):
+        bits.append(f"营收同比 {fund['revenue_growth']}")
+    if fund.get("gross_margins"):
+        bits.append(f"毛利率 {fund['gross_margins']}")
+    if fund.get("forward_pe"):
+        bits.append(f"Fwd PE {fund['forward_pe']}")
+    if fund.get("free_cashflow"):
+        bits.append(f"FCF {fund['free_cashflow']}")
+    if fund.get("target_mean"):
+        bits.append(f"一致目标价 {cs}{fund['target_mean']}")
+    elif fund.get("dividend_yield"):
+        bits.append(f"股息率 {fund['dividend_yield']}")
+    return " | ".join(bits[:5])
+
+
 def format_price_alert_html(
     stock: Dict[str, Any],
     quote: Dict[str, Any],
@@ -81,10 +102,13 @@ def format_price_alert_html(
             "",
             f"<b>📊 综合深度分析与预测（{html.escape(str(driver))}）</b>",
         ]
+        f_strip = _fmt_fundamental_strip(analysis.get("fundamentals") if isinstance(analysis, dict) else None, currency)
+        if f_strip:
+            parts.append(f"<code>{html.escape(f_strip)}</code>")
         if exec_sum:
             parts.append(f"🎯 <b>核心结论</b>：{html.escape(str(exec_sum))}")
         if fund_news:
-            parts.append(f"🏭 <b>行业动态与消息面</b>：{html.escape(str(fund_news))}")
+            parts.append(f"🏢 <b>业绩产品与行业归因</b>：{html.escape(str(fund_news))}")
         if sent_mood:
             parts.append(f"🌡️ <b>市场情绪与资金博弈</b>：{html.escape(str(sent_mood))}")
         if macro_peer:
@@ -234,26 +258,30 @@ def format_opportunity_report_messages(report: Dict[str, Any]) -> List[Tuple[str
             chg = float(p.get("change_pct") or 0.0)
             chg_s = f"{'+' if chg > 0 else ''}{chg:.2f}%"
             score = p.get("conviction_score", 80)
-            t = p.get("technicals") or {}
-            q_bits = []
-            if t.get("rsi14") is not None:
-                q_bits.append(f"RSI={t['rsi14']}")
-            if t.get("vol_ratio") is not None:
-                q_bits.append(f"量比={t['vol_ratio']}x")
-            if t.get("ret_5d") is not None:
-                q_bits.append(f"5日={t['ret_5d']:+.1f}%")
-            q_line = f"<code>{html.escape(' | '.join(q_bits))}</code>\n" if q_bits else ""
+            f_strip = _fmt_fundamental_strip(p.get("fundamentals"), cur)
+            if not f_strip:
+                t = p.get("technicals") or {}
+                if t.get("ret_5d") is not None:
+                    f_strip = f"5日={t['ret_5d']:+.1f}%"
+            q_line = f"<code>{html.escape(f_strip)}</code>\n" if f_strip else ""
+
+            ev_txt = str(p.get("earnings_valuation") or "").strip()
+            prd_txt = str(p.get("product_rd_commercial") or "").strip()
+            ev_line = f"• <b>📊 业绩与估值</b>：{html.escape(ev_txt)}\n" if ev_txt else ""
+            prd_line = f"• <b>🔬 产品研发与商业化</b>：{html.escape(prd_txt)}\n" if prd_txt else ""
 
             card = (
                 f"<b>{i}. {html.escape(sym)}</b> ({html.escape(name)}) · {mkt} · <b>{html.escape(px_str)} ({chg_s})</b>\n"
                 f"🏷️ {html.escape(str(p.get('theme_tag', '')))} ｜ {html.escape(str(p.get('opportunity_type', '')))} ｜ 胜率分 <b>{score}</b>\n"
                 f"{q_line}"
-                f"• <b>为何是今天</b>：{html.escape(str(p.get('why_now', '')))}\n"
-                f"• <b>逻辑与预期差</b>：{html.escape(str(p.get('variant_view', '')))}\n"
-                f"• <b>量价与价位</b>：{html.escape(str(p.get('technical_setup', '')))} "
+                f"• <b>📌 为何是今天</b>：{html.escape(str(p.get('why_now', '')))}\n"
+                f"{ev_line}"
+                f"{prd_line}"
+                f"• <b>💡 核心预期差</b>：{html.escape(str(p.get('variant_view', '')))}\n"
+                f"• <b>📍 情绪与价位</b>：{html.escape(str(p.get('technical_setup', '')))} "
                 f"（观察区 <code>{html.escape(str(p.get('entry_zone', '-')))}</code> / 目标 <code>{html.escape(str(p.get('target_zone', '-')))}</code> / 证伪止损 <code>{html.escape(str(p.get('stop_loss', '-')))}</code>）\n"
-                f"• <b>反方风险</b>：{html.escape(str(p.get('key_risk', '')))}\n"
-                f"• <b>组合互补</b>：{html.escape(str(p.get('portfolio_fit', '')))}\n"
+                f"• <b>⚠️ 反方风险</b>：{html.escape(str(p.get('key_risk', '')))}\n"
+                f"• <b>🔄 组合互补</b>：{html.escape(str(p.get('portfolio_fit', '')))}\n"
             )
 
             candidate_body = "\n".join(chunk_lines + [card])

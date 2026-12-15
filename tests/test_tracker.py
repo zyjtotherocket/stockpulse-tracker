@@ -340,13 +340,21 @@ def test_fastapi_endpoints_crud(tmp_path: Path):
                         "opportunity_type": "资金轮动领涨",
                         "conviction_score": 86,
                         "why_now": "公用事业板块逆势领涨，资金避险切换。",
+                        "earnings_valuation": "营收稳步增长，营业利润率超30%，Forward PE处于合理区间。",
+                        "product_rd_commercial": "新能源发电与储能装机管线充足，AI数据中心长期购电协议(PPA)商业化加速兑现。",
                         "variant_view": "兼顾防御现金流与数据中心用电长期增长。",
-                        "technical_setup": "放量站上MA20。",
+                        "technical_setup": "资金承接稳健，站稳中期支撑区间。",
                         "entry_zone": "$80-$83",
                         "target_zone": "$90-$94",
                         "stop_loss": "$77",
                         "key_risk": "长端美债收益率大幅飙升压制估值。",
                         "portfolio_fit": "对冲当前科技高仓位。",
+                        "fundamentals": {
+                            "revenue_growth": "9.4%",
+                            "gross_margins": "61.2%",
+                            "forward_pe": "21.5",
+                            "target_mean": "92.0",
+                        },
                     }
                 ],
                 "rotation_advice": "适当分散单一科技集中度。",
@@ -354,4 +362,7 @@ def test_fastapi_endpoints_crud(tmp_path: Path):
         )
         assert len(msgs) >= 2
         assert "NEE" in msgs[1][1]
+        assert "业绩与估值" in msgs[1][1]
+        assert "产品研发与商业化" in msgs[1][1]
+        assert "Fwd PE 21.5" in msgs[1][1]
         assert "防御轮动" in msgs[0][1]

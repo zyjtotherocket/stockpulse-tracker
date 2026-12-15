@@ -381,13 +381,28 @@ function populateNewsSymbolFilter(watchlist) {
 
 let currentAnalysisSymbol = null;
 
+function fmtFundamentalStrip(f, cur) {
+  if (!f || typeof f !== "object") return "";
+  const cs = cur === "JPY" ? "¥" : "$";
+  const parts = [
+    f.market_cap ? `市值 ${f.market_cap}` : null,
+    f.revenue_growth ? `营收同比 ${f.revenue_growth}` : null,
+    f.gross_margins ? `毛利率 ${f.gross_margins}` : null,
+    f.operating_margins ? `营业利润率 ${f.operating_margins}` : null,
+    f.forward_pe ? `Fwd PE ${f.forward_pe}` : null,
+    f.free_cashflow ? `FCF ${f.free_cashflow}` : null,
+    f.target_mean ? `华尔街目标价 ${cs}${f.target_mean}` : null,
+  ].filter(Boolean);
+  return parts.join(" · ");
+}
+
 window.quickAnalyze = async function (symbol) {
   currentAnalysisSymbol = symbol;
   const modal = $("#analysis-modal");
   const titleEl = $("#am-title");
   const bodyEl = $("#am-body");
   titleEl.textContent = `📊 ${symbol} 综合深度分析与未来 1–5 日预测`;
-  bodyEl.innerHTML = `<div class="empty-card">⏳ 正在拉取 ${escHtml(symbol)} 3 个月量价技术指标（MA/RSI/ATR/量比）、宏观与同业超额收益、近 24 小时新闻并生成综合预测...</div>`;
+  bodyEl.innerHTML = `<div class="empty-card">⏳ 正在拉取 ${escHtml(symbol)} 真实财报与估值档案、产品/研发/商业化动态、所在行业新闻与市场情绪并生成深度分析...</div>`;
   modal.classList.remove("hidden");
 
   try {
@@ -397,9 +412,20 @@ window.quickAnalyze = async function (symbol) {
     const q = res.quote || {};
     const a = res.analysis || {};
     const t = a.technicals || {};
+    const f = a.fundamentals || {};
     const cur = q.currency || "USD";
+    const cs = cur === "JPY" ? "¥" : "$";
     const pct = q.change_pct != null ? `${Number(q.change_pct) > 0 ? "+" : ""}${Number(q.change_pct).toFixed(2)}%` : "-";
     const fmtRet = (v) => (v != null ? `${Number(v) > 0 ? "+" : ""}${Number(v).toFixed(1)}%` : "-");
+    const hasFund = !!(f.revenue_growth || f.gross_margins || f.forward_pe || f.target_mean);
+    const fundMetricsHtml = hasFund
+      ? `<div class="am-metrics">
+          <div class="am-metric"><span>营收 / 盈利同比</span><strong>${escHtml(f.revenue_growth || "-")} / ${escHtml(f.earnings_growth || "-")}</strong></div>
+          <div class="am-metric"><span>毛利率 / 营业利润率</span><strong>${escHtml(f.gross_margins || "-")} / ${escHtml(f.operating_margins || "-")}</strong></div>
+          <div class="am-metric"><span>Fwd PE / 自由现金流</span><strong>${escHtml(f.forward_pe || "-")} / ${escHtml(f.free_cashflow || "-")}</strong></div>
+          <div class="am-metric"><span>华尔街一致目标价</span><strong>${f.target_mean ? `${cs}${escHtml(f.target_mean)}` : "-"}</strong></div>
+        </div>`
+      : "";
 
     titleEl.textContent = `📊 ${symbol} 深度分析 · ${a.driver_tag || "综合归因"} (${fmtPrice(q.price, cur)} ${pct})`;
     bodyEl.innerHTML = `
@@ -408,8 +434,10 @@ window.quickAnalyze = async function (symbol) {
         <div>${escHtml(a.executive_summary || "-")}</div>
       </div>
 
+      ${fundMetricsHtml}
+
       <div class="am-section">
-        <h4>🏭 行业动态与消息面深度归因</h4>
+        <h4>🏢 公司业绩、产品商业化与行业深度归因</h4>
         <div>${escHtml(a.fundamental_news || a.cause || "-")}</div>
       </div>
 
@@ -587,15 +615,15 @@ function renderOpportunityReport(record) {
       const chg = Number(p.change_pct || 0);
       const chgBadge = chg >= 0 ? "badge-up" : "badge-down";
       const t = p.technicals || {};
-      const techStrip = [
-        t.rsi14 != null ? `RSI(14)=${t.rsi14}` : null,
-        t.vol_ratio != null ? `量比=${t.vol_ratio}x` : null,
-        t.ret_5d != null ? `5日=${t.ret_5d > 0 ? "+" : ""}${t.ret_5d}%` : null,
-        t.ret_20d != null ? `20日=${t.ret_20d > 0 ? "+" : ""}${t.ret_20d}%` : null,
-        t.ma20 != null ? `MA20=${fmtPrice(t.ma20, cur)}` : null,
-      ]
-        .filter(Boolean)
-        .join(" · ");
+      const f = p.fundamentals || {};
+      const fundStrip =
+        fmtFundamentalStrip(f, cur) ||
+        [
+          t.ret_5d != null ? `5日=${t.ret_5d > 0 ? "+" : ""}${t.ret_5d}%` : null,
+          t.ret_20d != null ? `20日=${t.ret_20d > 0 ? "+" : ""}${t.ret_20d}%` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
 
       return `
         <article class="opp-card">
@@ -615,17 +643,19 @@ function renderOpportunityReport(record) {
             </div>
           </div>
 
-          ${techStrip ? `<div style="font-size:11.5px;color:#8ea0bc;font-family:ui-monospace,monospace">${escHtml(techStrip)}</div>` : ""}
+          ${fundStrip ? `<div style="font-size:11.5px;color:#93c5fd;font-family:ui-monospace,monospace">${escHtml(fundStrip)}</div>` : ""}
 
           <div class="opp-levels">
             <div class="opp-lvl"><span>观察介入区</span><strong style="color:#93c5fd">${escHtml(p.entry_zone || "-")}</strong></div>
-            <div class="opp-lvl"><span>1-4周目标位</span><strong style="color:#34d399">${escHtml(p.target_zone || "-")}</strong></div>
+            <div class="opp-lvl"><span>中期目标位</span><strong style="color:#34d399">${escHtml(p.target_zone || "-")}</strong></div>
             <div class="opp-lvl"><span>逻辑证伪/止损</span><strong style="color:#f87171">${escHtml(p.stop_loss || "-")}</strong></div>
           </div>
 
           <div class="opp-block"><strong>📌 为何是今天（24h催化）：</strong>${escHtml(p.why_now || "-")}</div>
-          <div class="opp-block"><strong>💡 核心逻辑与预期差：</strong>${escHtml(p.variant_view || "-")}</div>
-          <div class="opp-block"><strong>📈 量价结构：</strong>${escHtml(p.technical_setup || "-")}</div>
+          ${p.earnings_valuation ? `<div class="opp-block"><strong>📊 业绩与估值透视：</strong>${escHtml(p.earnings_valuation)}</div>` : ""}
+          ${p.product_rd_commercial ? `<div class="opp-block"><strong>🔬 产品前景、研发与商业化预测：</strong>${escHtml(p.product_rd_commercial)}</div>` : ""}
+          <div class="opp-block"><strong>💡 核心预期差：</strong>${escHtml(p.variant_view || "-")}</div>
+          <div class="opp-block"><strong>📍 情绪与价位参考：</strong>${escHtml(p.technical_setup || "-")}</div>
           <div class="opp-block"><strong>🔄 组合互补/换仓价值：</strong>${escHtml(p.portfolio_fit || "-")}</div>
           <div class="opp-risk"><strong>⚠️ 最大反方风险：</strong>${escHtml(p.key_risk || "-")}</div>
 
@@ -678,7 +708,7 @@ async function triggerOpportunityReport(pushTelegram) {
   const btn2 = $("#btn-gen-opp-push");
   btn1.disabled = true;
   btn2.disabled = true;
-  $("#opp-container").innerHTML = `<div class="empty-card">⏳ 正在扫描全市场 24 小时宏观、10 大行业 ETF 资金流、Yahoo 领涨/活跃/超跌榜单与美日催化新闻，并对候选标的进行逐只量化核验（约需 15–25 秒）...</div>`;
+  $("#opp-container").innerHTML = `<div class="empty-card">⏳ 正在扫描全市场 24 小时行业资金流与突发催化，并对每只候选股逐只拉取真实财报估值、产品研发与商业化动态生成深度个股研报（约需 20–35 秒）...</div>`;
   try {
     const res = await api(`/api/opportunities/generate?push_telegram=${pushTelegram}`, { method: "POST" });
     showToast(

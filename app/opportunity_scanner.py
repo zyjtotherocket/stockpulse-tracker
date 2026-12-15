@@ -15,6 +15,11 @@ import httpx
 
 from app.config import AppSettings
 from app.database import Database
+from app.fundamentals import (
+    fetch_company_business_news,
+    fetch_company_fundamentals,
+    format_fundamentals_for_prompt,
+)
 from app.market_hours import JP_TZ
 from app.news_fetcher import HEADERS, _split_google_news_title, fetch_news_for_stock
 from app.price_analyzer import _extract_json, fetch_technical_profile
@@ -344,11 +349,19 @@ async def _enrich_candidate(
         client, sym, current_price=quote.get("price"), current_volume=quote.get("volume")
     )
     news_task = fetch_news_for_stock(client, stock_stub, max_age_hours=36)
-    tech, news = await asyncio.gather(tech_task, news_task, return_exceptions=True)
+    fund_task = fetch_company_fundamentals(client, sym)
+    biz_news_task = fetch_company_business_news(client, sym, stock_stub["name"], mkt, limit=6)
+    tech, news, fund, biz_news = await asyncio.gather(
+        tech_task, news_task, fund_task, biz_news_task, return_exceptions=True
+    )
     if not isinstance(tech, dict):
         tech = {}
     if not isinstance(news, list):
         news = []
+    if not isinstance(fund, dict):
+        fund = {}
+    if not isinstance(biz_news, list):
+        biz_news = []
 
     return {
         "symbol": sym,
@@ -361,6 +374,8 @@ async def _enrich_candidate(
         "volume": quote.get("volume"),
         "market_state": quote.get("market_state"),
         "technicals": tech,
+        "fundamentals": fund,
+        "business_news": biz_news,
         "headlines": [
             {"source": n.get("source", ""), "title": n.get("title", ""), "age_min": n.get("age_minutes")}
             for n in news[:5]
@@ -398,10 +413,16 @@ def _build_fallback_report(
                 "opportunity_type": "量价异动跟踪",
                 "conviction_score": 76,
                 "why_now": f"过去 24 小时录得 {c['change_pct']:+.2f}% 异动，关联动态：{hl[:80]}。",
+                "earnings_valuation": format_fundamentals_for_prompt(c.get("fundamentals") or {}, c["currency"])[:220],
+                "product_rd_commercial": (
+                    "近期业务与产品动态："
+                    + "；".join(b["title"] for b in (c.get("business_news") or [])[:2])
+                    if c.get("business_news")
+                    else (c.get("fundamentals") or {}).get("business_summary", "详见公司主营业务进展")[:180]
+                ),
                 "variant_view": f"当前 5 日涨跌 {t.get('ret_5d')}%、20 日涨跌 {t.get('ret_20d')}%，趋势呈「{t.get('trend_label', '震荡')}」，具备短期资金博弈与轮动关注价值。",
                 "technical_setup": (
-                    f"现价 {cur_sym}{c['price']}，RSI(14)={t.get('rsi14')}，量比={t.get('vol_ratio')}x；"
-                    f"20 日支撑 {cur_sym}{t.get('sup_20d')}，压力 {cur_sym}{t.get('res_20d')}。"
+                    f"现价 {cur_sym}{c['price']}，20 日关键支撑 {cur_sym}{t.get('sup_20d')}，上方压力 {cur_sym}{t.get('res_20d')}。"
                 ),
                 "entry_zone": f"{cur_sym}{t.get('sup_5d') or c['price']} ~ {cur_sym}{c['price']}",
                 "target_zone": f"{cur_sym}{t.get('res_20d') or t.get('exp_5d_high')}",
@@ -409,6 +430,7 @@ def _build_fallback_report(
                 "key_risk": "若放量冲高回落或大盘风险偏好急转直下，短期动量可能快速衰减。",
                 "portfolio_fit": "可作为现有持仓之外的跨板块分散观察候选。",
                 "technicals": t,
+                "fundamentals": c.get("fundamentals") or {},
             }
         )
 
@@ -569,59 +591,58 @@ async def generate_daily_opportunity_report(
         if not enriched:
             return _build_fallback_report(report_date_jst, macros, sectors_sorted, [], portfolio_summary)
 
-        # -------- Stage 2B: Deep Constructive Buy-Side Report (Anti-Boilerplate!) --------
+        # -------- Stage 2B: Deep Personalized Company Research & Rotation Report --------
         cand_blocks: List[str] = []
         for c in enriched:
             t = c.get("technicals") or {}
+            f_txt = format_fundamentals_for_prompt(c.get("fundamentals") or {}, c["currency"])
             cs = "¥" if c["currency"] == "JPY" else "$"
-            hl_txt = " | ".join(f"[{h['source']}] {h['title']}" for h in c["headlines"][:4]) or "暂无个股单独新闻"
+            hl_txt = " | ".join(f"[{h['source']}] {h['title']}" for h in c["headlines"][:4]) or "暂无24h个股快讯"
+            biz_txt = " | ".join(f"[{b['source']}] {b['title']}" for b in (c.get("business_news") or [])[:5]) or "暂无额外产品/研发动态"
             cand_blocks.append(
-                f"• {c['symbol']} ({c['name']}, {c['market']}市场, 币种 {c['currency']})\n"
-                f"  实时价: {cs}{c['price']} (当日 {c['change_pct']:+.2f}%) | 初筛线索: {c['hint_reason']}\n"
-                f"  量价指标: 趋势={t.get('trend_label')} | MA5={cs}{t.get('ma5')} MA20={cs}{t.get('ma20')} MA60={cs}{t.get('ma60')} | "
-                f"RSI(14)={t.get('rsi14')} | 量比={t.get('vol_ratio')}x | ATR={cs}{t.get('atr14')} ({t.get('atr_pct')}%)\n"
-                f"  多周期涨跌: 5日={t.get('ret_5d')}% / 20日={t.get('ret_20d')}% / 60日={t.get('ret_60d')}% | "
-                f"20日支撑~压力: {cs}{t.get('sup_20d')}~{cs}{t.get('res_20d')} | 52周: {cs}{t.get('low_52w')}~{cs}{t.get('high_52w')}\n"
-                f"  近36h真实新闻: {hl_txt}"
+                f"=== 候选标的：{c['symbol']} ({c['name']}, {c['market']}市场, 币种 {c['currency']}) ===\n"
+                f"实时价: {cs}{c['price']} (当日 {c['change_pct']:+.2f}%) | 5日={t.get('ret_5d')}% / 20日={t.get('ret_20d')}% / 60日={t.get('ret_60d')}% | 20日支撑~压力: {cs}{t.get('sup_20d')}~{cs}{t.get('res_20d')} | 初筛线索: {c['hint_reason']}\n"
+                f"【公司真实业绩与估值档案】\n{f_txt}\n"
+                f"【近 14 天产品/研发/业绩与商业化动态】{biz_txt}\n"
+                f"【近 36 小时突发快讯】{hl_txt}"
             )
 
         stage2_prompt = (
-            f"你是一位掌管美日跨市场多策略基金的首席投资官（CIO），今天是日本时间 {now_jst.strftime('%Y-%m-%d %H:%M JST')}。"
-            "请基于过去 24 小时的真实宏观资金流、行业轮动、热点新闻以及下面【已完成实盘量化核验的候选股数据】，"
-            "为投资者撰写一份**极具建设性、逻辑犀利、有具体价位与证伪条件的《每日潜在投资与换仓机会报告》**。\n\n"
-            f"【宏观全景】：{macro_str}\n"
-            f"【10 大行业 ETF 资金强弱】：{sector_str}\n"
-            f"【用户当前持仓暴露（用于给出针对性换仓/对冲建议，严禁推荐这些已有股）】：\n{portfolio_summary}\n\n"
-            f"【已量化核验的候选标的池（全部价格与新闻均为真实实时数据）】：\n" + "\n\n".join(cand_blocks) + "\n\n"
-            "严格写作纪律（违反即不及格）：\n"
-            "1. **严禁空洞公式化套句**：绝对不要写“基本面稳健、长期前景广阔、具备成长潜力、值得关注、逢低布局、注意市场波动风险”这类废话！每一句都必须有**具体事实、具体因果传导链条、具体量化指标或具体价格位**。\n"
-            "2. **精选 3 到 4 只（至少 3 只）最具赔率与时机的标的**，必须严格从上面【已量化核验的候选标的池】中挑选（绝不编造池外代码或虚假价格！），尽量涵盖不同驱动类型（如趋势催化突破、板块轮动吸金、大盘优质错杀逆向、或低相关性防御对冲）。\n"
-            "3. 每只标的必须直击交易决策：\n"
-            "   - `why_now`：过去 24 小时到底发生了什么边际变化，为什么是今天而不是上个月看它？\n"
-            "   - `variant_view`：拆解商业/估值/资金博弈的深层逻辑与【市场预期差 / 潜在定价盲区】，要有独立见解；\n"
-            "   - `technical_setup`：引用真实 MA/RSI/量比/多周期位置，分析现在是该顺势切入、等回踩还是右侧确认；\n"
-            "   - `entry_zone` / `target_zone` / `stop_loss`：给出明确数字价位（对应真实币种）；\n"
-            "   - `key_risk`：给出最锋利的反方逻辑——什么具体事件或价位出现，说明这笔判断彻底错了？\n"
-            "   - `portfolio_fit`：结合用户当前组合（例如科技/AI 权重过高或杠杆仓位深套），说明买它能优化什么风险收益比，或可考虑从哪类暴露换仓过来。\n"
-            "4. `rotation_advice`：结合今天真实板块轮动与用户当前仓位结构，给出一针见血的换仓与风控建议。\n\n"
+            f"你是一位掌管美日跨市场基本面+事件驱动基金的首席投资官（CIO），今天是日本时间 {now_jst.strftime('%Y-%m-%d %H:%M JST')}。"
+            "投资者明确要求：**不要只看大盘和堆砌技术指标，每只推荐的股票必须做深入、个性化的公司基本面剖析**——"
+            "必须结合该公司真实的【业绩与财报质量】、【核心产品前景与研发管线】以及【商业化变现预测与估值定价】来讲透为什么值得投！\n\n"
+            f"【宏观与行业资金背景】：{macro_str}\n"
+            f"【10 大行业 ETF 强弱】：{sector_str}\n"
+            f"【用户当前持仓暴露（严禁推荐这些已有股，用于给出换仓/互补建议）】：\n{portfolio_summary}\n\n"
+            f"【已完成真实财报、产品动态与价位核验的候选池】：\n" + "\n\n".join(cand_blocks) + "\n\n"
+            "硬性写作纪律（必须逐条遵守）：\n"
+            "1. **拒绝空泛套话与纯大盘论**：严禁写“基本面稳健、长期前景广阔、具备成长潜力、顺应板块轮动、RSI超卖”这类公式句！所有论点必须扎根于**这家公司独有的商业模式、具体财务数字、具体产品/管线进展和商业化变现路径**。\n"
+            "2. **针对不同行业做个性化深度拆解**（精选 3–4 只，严格出自候选池且绝不编造未给出的假财务数据）：\n"
+            "   - 若是**医药/生物科技股**（如辉瑞、Relay）：必须具体拆解其**核心在研管线/临床三期或 FDA 审批进展、专利悬崖压力 vs 新药商业化峰值收入潜力、70%+毛利率与自由现金流对股息/研发的支撑、以及当前低 Forward PE 隐含的悲观预期是否过度**；\n"
+            "   - 若是**软件/AI/科技股**（如甲骨文等）：必须拆解其**云业务/核心产品增速、巨额资本开支与自由现金流的剪刀差、企业客户粘性与商业化 ROI 拐点、以及连续财报超预期背后的订单能见度**；\n"
+            "   - 若是**消费/工业/能源/日股**：必须拆解其**核心产品周期、市占率/提价权、利润率弹性、资本回报（回购/分红）与汇率/成本敏感度**。\n"
+            "3. **严禁堆砌技术面数字**：`technical_setup` 只需 1–2 句用人话讲清当前市场情绪位置和关键支撑/压力锚点即可，把 80% 篇幅留给**业绩质量 + 产品研发与商业化预测 + 预期差 + 反方证伪风险**！\n"
+            "4. 每只标的给出明确数字价位（`entry_zone` / `target_zone` / `stop_loss`）与针对用户真实仓位的 `portfolio_fit` 换仓建议。\n\n"
             "请只输出合法 JSON：\n"
-            '{"market_regime": "3-4句高密度复盘过去24小时全市场主线、资金从哪流出到哪流入（引用真实ETF/美债/VIX/日元数据）", '
-            '"hot_themes": [{"theme": "题材名", "analysis": "2句拆解资金强弱、核心催化与持续性判断（区分一日游还是中期主线）"}], '
+            '{"market_regime": "2-3句精炼交代过去24小时市场情绪主线与跨行业资金流向（作为背景，不要喧宾夺主）", '
+            '"hot_themes": [{"theme": "核心产业/交易主线", "analysis": "2句拆解背后的商业化驱动力、产业景气度与持续性判断"}], '
             '"opportunities": [{'
             '"symbol": "必须来自候选池的精确代码", '
-            '"theme_tag": "具体细分题材/行业", '
-            '"opportunity_type": "事件催化突破"|"资金轮动领涨"|"错杀逆向博弈"|"防御对冲配置"|"趋势加速主升", '
+            '"theme_tag": "具体细分行业与核心产品线", '
+            '"opportunity_type": "业绩反转突破"|"研发管线催化"|"估值错杀修复"|"商业化加速"|"防御现金流配置", '
             '"conviction_score": 70-96整数, '
-            '"why_now": "2句：过去24小时具体边际变化与触发原因", '
-            '"variant_view": "2-3句：深层逻辑与市场预期差（禁止空泛套话）", '
-            '"technical_setup": "2句：结合真实RSI/MA/量比/支撑压力的量价诊断", '
+            '"why_now": "2句：过去24小时具体发生了什么边际变化，为什么此刻是介入/观察窗口", '
+            '"earnings_valuation": "3句：深度拆解该公司真实营收/盈利增速、毛利/营业利润率、自由现金流、近几季EPS超/不及预期表现以及当前Forward PE/EV-EBITDA估值隐含的市场预期", '
+            '"product_rd_commercial": "3-4句：个性化深度剖析该公司的核心产品竞争力、研发管线/技术迭代进展、未来1-3年商业化变现空间与盈利兑现路径（禁止泛泛而谈）", '
+            '"variant_view": "2句：市场当前的认知盲区或预期差究竟在哪里", '
+            '"technical_setup": "1-2句：当前筹码情绪位置与关键支撑/压力位参考（少报指标数字，直给结论）", '
             '"entry_zone": "具体介入观察价格区间", '
-            '"target_zone": "未来1-4周目标价位区间", '
-            '"stop_loss": "具体止损/逻辑证伪价位", '
-            '"key_risk": "1-2句：最核心反方风险与证伪信号", '
-            '"portfolio_fit": "1-2句：与用户现有持仓的分散/换仓价值"'
+            '"target_zone": "结合估值与华尔街目标价给出的中期目标区间", '
+            '"stop_loss": "具体止损/基本面或价位证伪线", '
+            '"key_risk": "2句：针对该公司业务的锋利反方风险（例如临床失败、专利悬崖恶化、资本开支吞噬现金流、竞争格局恶化等具体证伪信号）", '
+            '"portfolio_fit": "1-2句：与用户当前持仓的互补或具体换仓建议"'
             '}], '
-            '"rotation_advice": "3句：针对用户当前真实仓位结构（集中度/杠杆/币种暴露）的具体换仓与再平衡建议"}'
+            '"rotation_advice": "3句：结合用户当前真实仓位结构（重仓集中度、杠杆损耗、行业暴露），给出务实的换仓与组合升级路径"}'
         )
 
         stage2_res = await _call_gemini_or_openai_json(
@@ -656,6 +677,8 @@ async def generate_daily_opportunity_report(
                     "opportunity_type": str(opp.get("opportunity_type") or "机会挖掘").strip(),
                     "conviction_score": max(60, min(98, int(opp.get("conviction_score") or 80))),
                     "why_now": str(opp.get("why_now") or "").strip(),
+                    "earnings_valuation": str(opp.get("earnings_valuation") or "").strip(),
+                    "product_rd_commercial": str(opp.get("product_rd_commercial") or "").strip(),
                     "variant_view": str(opp.get("variant_view") or "").strip(),
                     "technical_setup": str(opp.get("technical_setup") or "").strip(),
                     "entry_zone": str(opp.get("entry_zone") or "").strip(),
@@ -664,6 +687,7 @@ async def generate_daily_opportunity_report(
                     "key_risk": str(opp.get("key_risk") or "").strip(),
                     "portfolio_fit": str(opp.get("portfolio_fit") or "").strip(),
                     "technicals": c.get("technicals") or {},
+                    "fundamentals": c.get("fundamentals") or {},
                     "headlines": c.get("headlines") or [],
                 }
             )

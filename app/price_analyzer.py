@@ -15,6 +15,11 @@ import httpx
 
 from app.config import AppSettings
 from app.database import Database
+from app.fundamentals import (
+    fetch_company_business_news,
+    fetch_company_fundamentals,
+    format_fundamentals_for_prompt,
+)
 from app.news_fetcher import HEADERS, _split_google_news_title, fetch_news_for_stock
 from app.price_fetcher import DEFAULT_HEADERS, parse_yahoo_chart_payload
 
@@ -489,9 +494,11 @@ async def generate_rapid_price_analysis(
         )
         news_task = fetch_news_for_stock(client, stock, max_age_hours=24)
         ind_news_task = fetch_industry_sentiment_news(client, sym, market)
+        fund_task = fetch_company_fundamentals(client, sym)
+        biz_news_task = fetch_company_business_news(client, sym, stock.get("name") or sym, market, limit=5)
 
-        ctx_res, tech_res, live_news, ind_news = await asyncio.gather(
-            ctx_task, tech_task, news_task, ind_news_task, return_exceptions=True
+        ctx_res, tech_res, live_news, ind_news, fund_res, biz_news = await asyncio.gather(
+            ctx_task, tech_task, news_task, ind_news_task, fund_task, biz_news_task, return_exceptions=True
         )
 
         macros, peers = ctx_res if isinstance(ctx_res, tuple) else ([], [])
@@ -500,6 +507,9 @@ async def generate_rapid_price_analysis(
             live_news = []
         if not isinstance(ind_news, list):
             ind_news = []
+        fund = fund_res if isinstance(fund_res, dict) else {}
+        if not isinstance(biz_news, list):
+            biz_news = []
 
         # Combine freshest 24h headlines + recent high-score DB news for multi-day narrative
         db_news = db.list_news(limit=8, symbol=sym)
@@ -541,6 +551,10 @@ async def generate_rapid_price_analysis(
         ind_news_block = "\n".join(
             f"- [{h['source']}] {h['title']}" for h in ind_news[:6]
         ) or "- 暂无额外行业新闻"
+        fund_block = format_fundamentals_for_prompt(fund, cur)
+        biz_news_block = "\n".join(
+            f"- [{b['source']}] {b['title']}" for b in biz_news[:5]
+        ) or "- 暂无额外产品/业绩动态"
 
         # Compute alpha vs primary benchmark
         stock_pct = float(quote.get("change_pct") or 0.0)
@@ -554,37 +568,37 @@ async def generate_rapid_price_analysis(
         # Keep technical context concise as reference anchors, NOT the main focus
         tech_lines = (
             f"近期走势：5日 {tech.get('ret_5d')}% / 20日 {tech.get('ret_20d')}%（{tech.get('trend_label', '震荡')}，{_intraday_position_note(quote)}）\n"
-            f"关键锚点价位：近20日支撑 {c_sym}{tech.get('sup_20d')} / 压力 {c_sym}{tech.get('res_20d')} | 量比 {tech.get('vol_ratio')}x | 未来5日统计波幅区间 {c_sym}{tech.get('exp_5d_low')}~{c_sym}{tech.get('exp_5d_high')}"
+            f"关键锚点价位：近20日支撑 {c_sym}{tech.get('sup_20d')} / 压力 {c_sym}{tech.get('res_20d')} | 未来5日统计波幅区间 {c_sym}{tech.get('exp_5d_low')}~{c_sym}{tech.get('exp_5d_high')}"
         )
 
         prompt = (
-            "你是一位顶级买方股票研究总监。投资者特别强调：**不要堆砌枯燥的技术指标数字（少提 MA/RSI/ATR 套话）**，"
-            "请把 70% 的笔墨放在【行业与赛道消息传导】、【市场情绪与资金博弈】以及【有逻辑深度的后续情景推演】上，"
-            "技术面只用人话点出关键支撑/压力位作决策锚点即可！\n\n"
+            "你是一位顶级买方股票研究总监。投资者明确要求：**不要堆砌枯燥的技术指标数字，也不要泛泛只谈大盘**，"
+            "请把核心篇幅放在【该公司自身业绩/估值/产品研发与商业化逻辑】、【所在行业消息传导】以及【市场情绪与资金博弈】上，"
+            "给出真正个性化、有深度的公司研究视角与后续情景推演！\n\n"
             f"【标的概况】{sym} ({stock.get('name', '')}, {market}市场, 币种 {cur})\n"
             f"【实时行情】当前 {c_sym}{quote.get('price')}（昨收 {c_sym}{quote.get('previous_close')}，当日涨跌 {stock_pct:+.2f}%，阶段 {quote.get('market_state')}，触发原因：{reason or '主动深度诊断'}）\n"
-            f"【相对强弱】{alpha_str}\n"
-            f"【宏观风向】{macro_line}\n"
-            f"【同业资金对照】{peer_line}\n"
+            f"【公司真实业绩、估值与主营档案】\n{fund_block}\n"
+            f"【近 14 天公司产品/研发/业绩与商业化新闻】\n{biz_news_block}\n"
             f"【所在行业/赛道 24h 最新动态】\n{ind_news_block}\n"
-            f"【个股近 24h 消息与事件脉络】\n{news_block}\n"
+            f"【个股近 24h 突发快讯】\n{news_block}\n"
+            f"【相对强弱与外部环境】{alpha_str} | 宏观：{macro_line} | 同业：{peer_line}\n"
             f"【极简价位参考】\n{tech_lines}\n"
             f"【用户持仓与仓位权重】{pos_ctx['summary']}\n\n"
             "写作要求（极其重要）：\n"
-            "1. **拒绝纯技术指标罗列**：严禁把篇幅浪费在报 MA5/MA20/MA60/RSI/ATR 数值上；重点解读「行业发生了什么」「市场现在在担心/炒作什么叙事」「资金是从哪流出流向哪」「机构与散户的情绪是否走到极端」。\n"
-            "2. **绝不编造未给出的假新闻或假财报数字**；若个股无独立公告，深入结合【行业 24h 动态】和【同业强弱】解释赛道情绪如何传导到该标的。\n"
-            "3. **三情景预测**（基准/乐观/风险，概率之和=100%）：以**事件催化与情绪拐点**为核心驱动逻辑，顺带标明关键价格锚点即可。\n"
-            "4. **持仓策略**：结合用户真实持仓占比与盈亏，给出具体、有建设性的情绪面/消息面观察信号和应对预案。\n"
+            "1. **深度绑定公司业绩与产品商业化**：结合真实营收/盈利增速、毛利/自由现金流、Forward PE 与华尔街预期、以及具体产品/研发/商业化进展，解释这波涨跌背后是在重估公司哪块基本面预期。\n"
+            "2. **拒绝纯技术指标罗列**：严禁把篇幅浪费在报 MA/RSI/ATR 数值上；重点解读「公司与行业发生了什么」「市场情绪是在恐慌错杀还是逻辑证伪」。\n"
+            "3. **绝不编造未给出的假财务数据或假新闻**。\n"
+            "4. **三情景预测**（基准/乐观/风险，概率之和=100%）：以**业绩/产品商业化催化与情绪拐点**为核心驱动逻辑，顺带标明关键价格锚点即可。\n"
             "请只输出合法 JSON 对象：\n"
-            '{"driver_tag": "行业叙事切换"|"个股事件驱动"|"市场情绪宣泄"|"板块资金轮动"|"汇率宏观驱动"|"估值与筹码博弈", '
-            '"executive_summary": "2句核心结论：用人话讲透这波波动的真实驱动叙事，以及当前市场情绪处于什么阶段", '
-            '"fundamental_news": "3句行业与消息面深度归因：把【所在行业动态】和【个股消息】串成清晰因果链，判断属于短期情绪噪声还是中期基本面/竞争格局变化", '
-            '"sentiment_mood": "2-3句市场情绪与资金博弈分析：结合VIX、同业分化、量能活跃度与盘面承接，判断市场是在恐慌杀跌、筹码松动、获利了结还是资金抢筹分歧", '
-            '"macro_peer": "1-2句同业与宏观环境对照：说明外部环境和竞争对手表现对该股是顺风还是逆风", '
-            '"forecast_base": "基准情景(XX%概率)：未来1-5日情绪与资金演变路径及预期震荡区间", '
-            '"forecast_bull": "乐观情景(XX%概率)：什么行业消息或情绪拐点能触发反转，上方看哪一线", '
-            '"forecast_bear": "风险情景(XX%概率)：什么利空发酵或情绪踩踏会打破平衡，下方防线在哪", '
-            '"position_strategy": "2-3句针对用户当前仓位占比与浮盈亏的务实建议（盯什么消息/情绪指标，以及关键价位应对纪律）"}'
+            '{"driver_tag": "业绩估值重估"|"产品/研发催化"|"行业叙事切换"|"市场情绪宣泄"|"板块资金轮动"|"汇率宏观驱动", '
+            '"executive_summary": "2句核心结论：结合公司基本面与当前市场情绪，一针见血定性本次波动本质", '
+            '"fundamental_news": "3-4句公司业绩、产品商业化与行业深度归因：引用真实业绩质量（增速/利润率/现金流/估值）+ 产品研发或商业化进展 + 行业消息传导，判断是短期情绪噪音还是中期商业逻辑变化", '
+            '"sentiment_mood": "2-3句市场情绪与资金博弈分析：结合VIX、同业分化与盘面承接，判断市场情绪是否过度悲观/亢奋，筹码在向哪切换", '
+            '"macro_peer": "1-2句同业与宏观环境对照：说明外部环境与竞争对手表现对该股商业前景是顺风还是逆风", '
+            '"forecast_base": "基准情景(XX%概率)：未来1-5日情绪与基本面消化路径及预期震荡区间", '
+            '"forecast_bull": "乐观情景(XX%概率)：什么产品/业绩催化或情绪拐点能触发估值修复，上方看哪一线", '
+            '"forecast_bear": "风险情景(XX%概率)：什么业务利空发酵或情绪踩踏会打破平衡，下方防线在哪", '
+            '"position_strategy": "2-3句针对用户当前仓位占比与浮盈亏的务实建议（盯什么公司业绩/产品验证节点与关键价位纪律）"}'
         )
 
         try:
@@ -674,6 +688,7 @@ async def generate_rapid_price_analysis(
                     "benchmarks_summary": macro_line,
                     "peers_summary": peer_line,
                     "industry_headlines": ind_news[:5],
+                    "fundamentals": fund,
                     "technicals": tech,
                     "position": pos_ctx,
                     "used_llm": "true",
