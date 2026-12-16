@@ -1,0 +1,49 @@
+name: Japanese Learner Telegram Replies
+
+on:
+  schedule:
+    # Public 仓库免费不限时长：每 5 分钟检查一次 Telegram 回复指令（重点/掌握/测验/再来一组/自由提问）
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: daily-japanese-work-learner
+  cancel-in-progress: false
+
+jobs:
+  poll-replies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Restore learned vocabulary history
+        uses: actions/cache/restore@v4
+        with:
+          path: data/japanese_history.json
+          key: japanese-learner-history-${{ github.run_id }}
+          restore-keys: |
+            japanese-learner-history-
+
+      - name: Poll & respond to owner Telegram commands
+        id: poll
+        env:
+          JAPANESE_TELEGRAM_BOT_TOKEN: ${{ secrets.JAPANESE_TELEGRAM_BOT_TOKEN }}
+          JAPANESE_TELEGRAM_CHAT_ID: ${{ secrets.JAPANESE_TELEGRAM_CHAT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: python japanese_cloud.py poll-commands
+
+      - name: Save updated state (only when new messages processed)
+        if: success() && steps.poll.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: data/japanese_history.json
+          key: japanese-learner-history-${{ github.run_id }}
