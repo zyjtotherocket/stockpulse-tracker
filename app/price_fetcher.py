@@ -18,15 +18,171 @@ YAHOO_CHART_ENDPOINTS = [
     "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}",
 ]
 
+CNBC_QUOTE_URL = "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
+CNBC_5D_CHART_URL = "https://ts-api.cnbc.com/harmony/app/charts/5D.json"
+
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
+        "Chrome/133.0.0.0 Safari/537.36"
     ),
     "Accept": "application/json,text/plain,*/*",
     "Accept-Language": "en-US,en;q=0.9,ja;q=0.8",
 }
+
+
+def _to_cnbc_symbol(symbol: str, market: str = "") -> str:
+    sym = symbol.strip().upper()
+    if sym.endswith(".T"):
+        return f"{sym}-JP"
+    if market.upper() == "JP" and sym.isdigit() and len(sym) == 4:
+        return f"{sym}.T-JP"
+    return sym
+
+
+def _parse_num(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().replace(",", "").replace("%", "").replace("+", "")
+    if not s or s.upper() in {"N/A", "UNCH", "-"}:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_cnbc_quote_item(
+    symbol: str,
+    market: str,
+    item: Dict[str, Any],
+    include_extended_hours: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Parse a single CNBC FormattedQuote JSON object into a normalized quote dict."""
+    if not isinstance(item, dict):
+        return None
+    reg_price = _parse_num(item.get("last"))
+    prev_close = _parse_num(item.get("previous_day_closing"))
+    if reg_price is None:
+        return None
+
+    mkt = market.upper() if market else ("JP" if symbol.upper().endswith(".T") else "US")
+    market_info = get_market_status(mkt)
+    raw_status = str(item.get("curmktstatus") or "").upper()
+    status_map = {"REG_MKT": "REGULAR", "PRE_MKT": "PRE", "POST_MKT": "POST"}
+    session_state = status_map.get(raw_status, str(market_info["state"]))
+
+    latest_price = reg_price
+    eff_time_str = str(item.get("last_time") or "")
+    ext = item.get("ExtendedMktQuote")
+    if include_extended_hours and mkt == "US" and isinstance(ext, dict):
+        ext_last = _parse_num(ext.get("last"))
+        ext_type = str(ext.get("type") or "").upper()
+        if ext_last is not None and raw_status in {"PRE_MKT", "POST_MKT"}:
+            latest_price = ext_last
+            eff_time_str = str(ext.get("last_time") or eff_time_str)
+            if ext_type == "PRE_MKT" or raw_status == "PRE_MKT":
+                session_state = "PRE"
+                # In pre-market, CNBC's `last` is yesterday's regular close
+                prev_close = reg_price
+            else:
+                session_state = "POST"
+
+    change = (latest_price - prev_close) if (prev_close not in (None, 0)) else 0.0
+    change_pct = ((change / prev_close) * 100.0) if (prev_close not in (None, 0)) else 0.0
+
+    day_high = _parse_num(item.get("high"))
+    day_low = _parse_num(item.get("low"))
+    vol_f = _parse_num(item.get("volume"))
+
+    # Derive real trading date from CNBC ISO timestamp (e.g. 2026-12-23T10:00:43.000+0900)
+    quote_trading_date = str(market_info["trading_date"])
+    if len(eff_time_str) >= 10 and eff_time_str[4] == "-" and eff_time_str[7] == "-":
+        quote_trading_date = eff_time_str[:10]
+
+    currency = str(item.get("currencyCode") or ("JPY" if mkt == "JP" else "USD")).upper()
+    return {
+        "symbol": symbol.upper(),
+        "market": mkt,
+        "name": str(item.get("name") or item.get("shortName") or "").strip(),
+        "price": round(latest_price, 4),
+        "previous_close": round(prev_close, 4) if prev_close is not None else None,
+        "change": round(change, 4),
+        "change_pct": round(change_pct, 2),
+        "currency": currency,
+        "day_high": round(day_high, 4) if day_high is not None else None,
+        "day_low": round(day_low, 4) if day_low is not None else None,
+        "volume": int(vol_f) if vol_f is not None else None,
+        "market_state": session_state,
+        "quote_trading_date": quote_trading_date,
+        "source": "cnbc_live",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "raw": {
+            "regularMarketPrice": reg_price,
+            "curmktstatus": raw_status,
+            "last_time": eff_time_str,
+        },
+    }
+
+
+async def _fetch_cnbc_batch_quotes(
+    client: httpx.AsyncClient,
+    watchlist: List[Dict[str, Any]],
+    include_extended_hours: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """Fetch all US & JP stock quotes in one single fast CNBC batch HTTP call."""
+    if not watchlist:
+        return {}
+    cnbc_to_stock: Dict[str, Dict[str, Any]] = {}
+    cnbc_syms: List[str] = []
+    for s in watchlist:
+        csym = _to_cnbc_symbol(s["symbol"], s.get("market", ""))
+        cnbc_to_stock[csym.upper()] = s
+        cnbc_syms.append(csym)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    # Chunk by 25 symbols per request to stay well within URL length limits
+    for i in range(0, len(cnbc_syms), 25):
+        chunk = cnbc_syms[i : i + 25]
+        try:
+            resp = await client.get(
+                CNBC_QUOTE_URL,
+                params={
+                    "symbols": "|".join(chunk),
+                    "requestMethod": "itv",
+                    "noform": "1",
+                    "partnerId": "2",
+                    "fund": "1",
+                    "exthrs": "1" if include_extended_hours else "0",
+                    "output": "json",
+                },
+                headers=DEFAULT_HEADERS,
+                timeout=10.0,
+            )
+            if resp.status_code != 200:
+                continue
+            raw_quotes = (resp.json().get("FormattedQuoteResult") or {}).get("FormattedQuote") or []
+            if isinstance(raw_quotes, dict):
+                raw_quotes = [raw_quotes]
+            for item in raw_quotes:
+                csym_key = str(item.get("symbol") or "").upper()
+                stock = cnbc_to_stock.get(csym_key)
+                if not stock:
+                    continue
+                parsed = parse_cnbc_quote_item(
+                    symbol=stock["symbol"],
+                    market=stock["market"],
+                    item=item,
+                    include_extended_hours=include_extended_hours,
+                )
+                if parsed:
+                    out[stock["symbol"]] = parsed
+        except Exception as exc:
+            logger.debug("CNBC batch quote fetch failed: %s", exc)
+    return out
 
 
 def _last_valid_float(values: Optional[List[Any]]) -> Optional[float]:
@@ -150,7 +306,17 @@ async def fetch_quote(
     market: str,
     include_extended_hours: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Fetch a single stock quote with endpoint failover."""
+    """Fetch a single stock quote using CNBC primary with Yahoo Finance v8 failover."""
+    cnbc_res = await _fetch_cnbc_batch_quotes(
+        client,
+        [{"symbol": symbol, "market": market}],
+        include_extended_hours=include_extended_hours,
+    )
+    if symbol in cnbc_res:
+        return cnbc_res[symbol]
+    if symbol.upper() in cnbc_res:
+        return cnbc_res[symbol.upper()]
+
     params = {
         "interval": "1m",
         "range": "1d",
@@ -190,20 +356,45 @@ async def fetch_all_quotes(
     max_concurrency: int = 8,
     client: Optional[httpx.AsyncClient] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Fetch quotes for all stocks in watchlist concurrently (reuses client if provided)."""
+    """Fetch quotes for all stocks using fast CNBC batch primary + Yahoo v8 failover."""
     semaphore = asyncio.Semaphore(max_concurrency)
     results: Dict[str, Dict[str, Any]] = {}
 
     async def _run(active_client: httpx.AsyncClient) -> None:
+        # Primary: single batch call to CNBC (covers US regular/pre/post + JP TSE live!)
+        cnbc_quotes = await _fetch_cnbc_batch_quotes(
+            active_client, watchlist, include_extended_hours=include_extended_hours
+        )
+        results.update(cnbc_quotes)
+
+        # Failover: only query Yahoo v8 for any symbols missing from CNBC
+        missing = [s for s in watchlist if s["symbol"] not in results]
+        if not missing:
+            return
+
         async def _worker(stock: Dict[str, Any]) -> None:
             sym = stock["symbol"]
             mkt = stock["market"]
             async with semaphore:
-                quote = await fetch_quote(active_client, sym, mkt, include_extended_hours)
-                if quote:
-                    results[sym] = quote
+                params = {
+                    "interval": "1m",
+                    "range": "1d",
+                    "includePrePost": "true" if include_extended_hours else "false",
+                }
+                for tmpl in YAHOO_CHART_ENDPOINTS:
+                    try:
+                        resp = await active_client.get(
+                            tmpl.format(symbol=sym), params=params, headers=DEFAULT_HEADERS, timeout=10.0
+                        )
+                        if resp.status_code == 200:
+                            parsed = parse_yahoo_chart_payload(sym, mkt, resp.json(), include_extended_hours)
+                            if parsed:
+                                results[sym] = parsed
+                                return
+                    except Exception:
+                        continue
 
-        await asyncio.gather(*(_worker(s) for s in watchlist), return_exceptions=True)
+        await asyncio.gather(*(_worker(s) for s in missing), return_exceptions=True)
 
     if client is not None:
         await _run(client)
@@ -219,7 +410,32 @@ async def fetch_5d_sparkline(
     symbol: str,
     max_points: int = 42,
 ) -> List[float]:
-    """Fetch 5-day hourly closing prices for a compact sparkline chart."""
+    """Fetch 5-day price series for a compact sparkline chart (CNBC primary + Yahoo failover)."""
+    # Primary: CNBC 5D intraday chart (works for both US and JP .T-JP)
+    try:
+        csym = _to_cnbc_symbol(symbol)
+        resp = await client.get(
+            CNBC_5D_CHART_URL,
+            params={"symbol": csym},
+            headers=DEFAULT_HEADERS,
+            timeout=10.0,
+        )
+        if resp.status_code == 200:
+            bars = (resp.json().get("barData") or {}).get("priceBars") or []
+            cleaned = []
+            for b in bars:
+                v = _parse_num(b.get("close"))
+                if v is not None:
+                    cleaned.append(round(v, 4))
+            if len(cleaned) >= 2:
+                if len(cleaned) > max_points:
+                    step = (len(cleaned) - 1) / (max_points - 1)
+                    cleaned = [cleaned[round(i * step)] for i in range(max_points)]
+                return cleaned
+    except Exception:
+        pass
+
+    # Failover: Yahoo Finance v8 5D hourly
     params = {"interval": "60m", "range": "5d", "includePrePost": "false"}
     for tmpl in YAHOO_CHART_ENDPOINTS:
         url = tmpl.format(symbol=symbol)
@@ -237,7 +453,6 @@ async def fetch_5d_sparkline(
             cleaned = [round(float(v), 4) for v in raw_closes if v is not None]
             if not cleaned:
                 continue
-            # Downsample evenly if too many points
             if len(cleaned) > max_points:
                 step = (len(cleaned) - 1) / (max_points - 1)
                 cleaned = [cleaned[round(i * step)] for i in range(max_points)]
@@ -276,8 +491,34 @@ async def fetch_all_sparklines(
 
 
 async def fetch_usdjpy_rate(client: Optional[httpx.AsyncClient] = None) -> Optional[float]:
-    """Fetch live USD/JPY exchange rate from Yahoo Finance (JPY=X)."""
+    """Fetch live USD/JPY exchange rate (CNBC JPY= primary + Yahoo JPY=X failover)."""
     async def _get(c: httpx.AsyncClient) -> Optional[float]:
+        # Primary: CNBC live FX
+        try:
+            resp = await c.get(
+                CNBC_QUOTE_URL,
+                params={
+                    "symbols": "JPY=",
+                    "requestMethod": "itv",
+                    "noform": "1",
+                    "partnerId": "2",
+                    "output": "json",
+                },
+                headers=DEFAULT_HEADERS,
+                timeout=8.0,
+            )
+            if resp.status_code == 200:
+                qs = (resp.json().get("FormattedQuoteResult") or {}).get("FormattedQuote") or []
+                if isinstance(qs, dict):
+                    qs = [qs]
+                if qs:
+                    px = _parse_num(qs[0].get("last"))
+                    if px and px > 50:
+                        return round(px, 3)
+        except Exception:
+            pass
+
+        # Failover: Yahoo Finance JPY=X
         for tmpl in YAHOO_CHART_ENDPOINTS:
             url = tmpl.format(symbol="JPY=X")
             try:

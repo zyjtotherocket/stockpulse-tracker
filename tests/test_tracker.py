@@ -15,7 +15,7 @@ from app.main import create_app
 from app.market_hours import get_market_status, infer_market, normalize_symbol
 from app.news_filter import assign_push_tier, is_similar_title, score_with_rules
 from app.notifier import format_news_digest_html, format_opportunity_report_messages, format_price_alert_html
-from app.price_fetcher import parse_yahoo_chart_payload
+from app.price_fetcher import parse_cnbc_quote_item, parse_yahoo_chart_payload
 from cloud_tick import sync_portfolio_to_db
 
 
@@ -101,6 +101,52 @@ def test_yahoo_chart_payload_parsing():
     assert pre_quote["previous_close"] == 126.0
     assert pre_quote["change_pct"] == -3.0
     assert pre_quote["market_state"] == "PRE"
+
+    # CNBC extended-hours US & comma-formatted JP quote parsing
+    cnbc_us = parse_cnbc_quote_item(
+        "GOOGL",
+        "US",
+        {
+            "symbol": "GOOGL",
+            "name": "Alphabet Class A",
+            "last": "289.92",
+            "previous_day_closing": "290.16",
+            "high": "290.17",
+            "low": "286.72",
+            "volume": "19,392,976",
+            "curmktstatus": "POST_MKT",
+            "last_time": "2026-12-22T16:00:00.000-0500",
+            "currencyCode": "USD",
+            "ExtendedMktQuote": {"type": "POST_MKT", "last": "292.12", "last_time": "2026-12-22T19:59:52.835-0500"},
+        },
+        include_extended_hours=True,
+    )
+    assert cnbc_us is not None
+    assert cnbc_us["price"] == 292.12
+    assert cnbc_us["previous_close"] == 290.16
+    assert cnbc_us["market_state"] == "POST"
+    assert cnbc_us["source"] == "cnbc_live"
+
+    cnbc_jp = parse_cnbc_quote_item(
+        "6902.T",
+        "JP",
+        {
+            "symbol": "6902.T-JP",
+            "name": "DENSO CORPORATION",
+            "last": "2,046.50",
+            "previous_day_closing": "2,034.00",
+            "high": "2,054.50",
+            "low": "2,034.50",
+            "volume": "1,741,700",
+            "curmktstatus": "REG_MKT",
+            "last_time": "2026-12-23T10:00:43.000+0900",
+            "currencyCode": "JPY",
+        },
+    )
+    assert cnbc_jp is not None
+    assert cnbc_jp["price"] == 2046.5
+    assert cnbc_jp["currency"] == "JPY"
+    assert cnbc_jp["quote_trading_date"] == "2026-12-23"
 
 
 def test_stepped_alert_engine_anti_spam_and_escalation(tmp_path: Path):
