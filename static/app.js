@@ -223,7 +223,7 @@ function renderHeader(data) {
     legendEl.innerHTML = `
       <span><i class="dot dot-us"></i> 美股 <strong>${usW.toFixed(1)}%</strong> ($${Math.round(Number(summary.us_value_usd || 0)).toLocaleString("en-US")})</span>
       <span><i class="dot dot-jp"></i> 日股 <strong>${jpW.toFixed(1)}%</strong> ($${Math.round(Number(summary.jp_value_usd || 0)).toLocaleString("en-US")})</span>
-      <span><i class="dot dot-cash"></i> 可用现金 <strong>${csW.toFixed(1)}%</strong> ($${Math.round(cashUsdTot).toLocaleString("en-US")})</span>
+      <span><i class="dot dot-cash"></i> 空仓资金 <strong>${csW.toFixed(1)}%</strong> ($${Math.round(cashUsdTot).toLocaleString("en-US")})</span>
       <span style="margin-left:auto;font-weight:700;color:${dColor}">今日盈亏：${dSg}$${dayPnl.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${dSg}${dayPct.toFixed(2)}%)</span>
     `;
   }
@@ -419,9 +419,9 @@ function renderWatchlist(data) {
             </div>
           </td>
           <td class="num">
-            <button class="btn btn-primary btn-sm" onclick="openTradeModal('${escHtml(s.symbol)}','${escHtml(s.market)}',${s.price ?? "''"},${s.shares ?? 0})">买/卖</button>
+            <button class="btn btn-primary btn-sm" onclick="openTradeModal('${escHtml(s.symbol)}','${escHtml(s.market)}',${s.price ?? "''"},${s.shares ?? 0})">增持/卖出</button>
             <button class="btn btn-secondary btn-sm" onclick="quickAnalyze('${escHtml(s.symbol)}')">深析</button>
-            <button class="btn btn-secondary btn-sm" onclick="editPosition('${escHtml(s.symbol)}', ${s.shares ?? "''"}, ${s.avg_cost ?? "''"})">持仓</button>
+            <button class="btn btn-secondary btn-sm" onclick="editPosition('${escHtml(s.symbol)}', ${s.shares ?? "''"}, ${s.avg_cost ?? "''"}, '${escHtml(s.market)}', ${s.price ?? "''"})">调仓</button>
             <button class="btn btn-secondary btn-sm" onclick="editThreshold('${escHtml(s.symbol)}', ${thr})">阈值</button>
             <button class="btn btn-danger btn-sm" onclick="removeStock('${escHtml(s.symbol)}')">删除</button>
           </td>
@@ -548,11 +548,53 @@ window.quickAnalyze = async function (symbol) {
   }
 };
 
-window.editPosition = async function (symbol, curShares, curCost) {
-  const sRaw = prompt(`设置 ${symbol} 的持仓股数（留空或填 0 清除持仓记录）：`, curShares === "" ? "" : String(curShares));
+window.editPosition = async function (symbol, curShares, curCost, market = "US", livePrice = "") {
+  const oldSh = curShares === "" || curShares == null ? 0 : Number(curShares);
+  const sRaw = prompt(`设置 ${symbol} 的最新持仓股数（当前 ${oldSh} 股；留空或填 0 清仓）：`, curShares === "" ? "" : String(curShares));
   if (sRaw === null) return;
   try {
-    if (sRaw.trim() === "" || parseFloat(sRaw) === 0) {
+    const newSh = sRaw.trim() === "" ? 0 : parseFloat(sRaw);
+    if (isNaN(newSh) || newSh < 0) {
+      showToast("请输入有效的非负数字", true);
+      return;
+    }
+
+    const delta = Number((newSh - oldSh).toFixed(6));
+    if (Math.abs(delta) > 1e-6) {
+      const actionLabel = delta > 0 ? `增持 ${delta} 股` : `卖出 ${Math.abs(delta)} 股`;
+      const linkCash = confirm(
+        `检测到 ${symbol} ${actionLabel}！\n点击「确定」将同步联动空仓资金（${delta > 0 ? "扣减空仓资金" : "回款进入空仓资金并算已实现盈亏"}）；\n点击「取消」则仅手动修改账面股数/成本。`
+      );
+      if (linkCash) {
+        const defaultPx = livePrice !== "" && livePrice != null ? String(livePrice) : (curCost === "" ? "" : String(curCost));
+        const pxRaw = prompt(`请输入本次 ${actionLabel} 的成交单价：`, defaultPx);
+        if (pxRaw === null) return;
+        const execPx = parseFloat(pxRaw);
+        if (isNaN(execPx) || execPx < 0) {
+          showToast("请输入有效的成交单价", true);
+          return;
+        }
+        const res = await api("/api/portfolio/trade", {
+          method: "POST",
+          body: JSON.stringify({
+            tx_type: delta > 0 ? "BUY" : "SELL",
+            symbol,
+            market,
+            shares: Math.abs(delta),
+            price: execPx,
+            fee: 0,
+            adjust_cash: true,
+            note: `调仓自动联动空仓资金 (${actionLabel})`,
+          }),
+        });
+        showToast(`✅ 已${actionLabel} ${symbol} @ ${execPx}，空仓资金已自动更新${formatCloudSyncSuffix(res.cloud_sync)}`);
+        await loadDashboard();
+        if (state.activeTab === "portfolio") loadPortfolioOverview();
+        return;
+      }
+    }
+
+    if (newSh === 0) {
       const res = await api(`/api/watchlist/${encodeURIComponent(symbol)}`, {
         method: "PATCH",
         body: JSON.stringify({ clear_position: true }),
@@ -563,17 +605,16 @@ window.editPosition = async function (symbol, curShares, curCost) {
     }
     const cRaw = prompt(`设置 ${symbol} 的持仓成本价：`, curCost === "" ? "" : String(curCost));
     if (cRaw === null) return;
-    const shares = parseFloat(sRaw);
     const avg_cost = parseFloat(cRaw);
-    if (isNaN(shares) || isNaN(avg_cost) || shares < 0 || avg_cost < 0) {
+    if (isNaN(avg_cost) || avg_cost < 0) {
       showToast("请输入有效的非负数字", true);
       return;
     }
     const res = await api(`/api/watchlist/${encodeURIComponent(symbol)}`, {
       method: "PATCH",
-      body: JSON.stringify({ shares, avg_cost }),
+      body: JSON.stringify({ shares: newSh, avg_cost }),
     });
-    showToast(`已更新 ${symbol} 持仓：${shares} 股 @ ${avg_cost}${formatCloudSyncSuffix(res.cloud_sync)}`);
+    showToast(`已更新 ${symbol} 持仓：${newSh} 股 @ ${avg_cost}${formatCloudSyncSuffix(res.cloud_sync)}`);
     loadDashboard();
   } catch (err) {
     showToast(err.message, true);
@@ -834,7 +875,11 @@ window.openTradeModal = function (symbol = "", market = "US", livePrice = "", cu
 function updateTradePreview() {
   const side = $("#tr-side").value;
   const mkt = $("#tr-market").value;
-  const sym = mkt === "JP" ? "¥" : "$";
+  const isJp = mkt === "JP";
+  const sym = isJp ? "¥" : "$";
+  const curLabel = isJp ? "JPY" : "USD";
+  const acct = state.dashboard?.account || {};
+  const curCash = Number(isJp ? (acct.cash_jpy || 0) : (acct.cash_usd || 0));
   const sh = parseFloat($("#tr-shares").value);
   const px = parseFloat($("#tr-price").value);
   const fee = parseFloat($("#tr-fee").value) || 0;
@@ -844,11 +889,13 @@ function updateTradePreview() {
   if (!isNaN(sh) && !isNaN(px) && sh > 0 && px >= 0) {
     const gross = sh * px;
     const net = side === "SELL" ? gross - fee : gross + fee;
+    const afterCash = adj ? (side === "SELL" ? curCash + net : curCash - net) : curCash;
+    const warnTxt = adj && side === "BUY" && afterCash < 0 ? "（⚠️ 超过当前空仓资金，可先点「+增加空仓资金」）" : "";
     el.textContent = side === "SELL"
-      ? `预计卖出回款：+${sym}${net.toLocaleString("en-US", { maximumFractionDigits: 2 })}${adj ? "（将自动计入可用现金并核算已实现盈亏）" : ""}`
-      : `预计买入花费：-${sym}${net.toLocaleString("en-US", { maximumFractionDigits: 2 })}${adj ? "（将自动从可用现金扣减并重算持仓均价）" : ""}`;
+      ? `卖出回款 +${sym}${net.toLocaleString("en-US", { maximumFractionDigits: 2 })} ｜ ${curLabel} 空仓资金：${sym}${curCash.toLocaleString("en-US", { maximumFractionDigits: 2 })} → ${sym}${afterCash.toLocaleString("en-US", { maximumFractionDigits: 2 })}`
+      : `增持花费 -${sym}${net.toLocaleString("en-US", { maximumFractionDigits: 2 })} ｜ ${curLabel} 空仓资金：${sym}${curCash.toLocaleString("en-US", { maximumFractionDigits: 2 })} → ${sym}${afterCash.toLocaleString("en-US", { maximumFractionDigits: 2 })}${warnTxt}`;
   } else {
-    el.textContent = "";
+    el.textContent = `当前 ${curLabel} 空仓资金：${sym}${curCash.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
   }
 }
 
@@ -1408,13 +1455,17 @@ function initEvents() {
       threshold_pct: thrRaw ? parseFloat(thrRaw) : null,
       shares: sharesRaw ? parseFloat(sharesRaw) : null,
       avg_cost: costRaw ? parseFloat(costRaw) : null,
+      deduct_cash: $("#add-deduct-cash") ? $("#add-deduct-cash").checked : false,
     };
     try {
       const res = await api("/api/watchlist", { method: "POST", body: JSON.stringify(payload) });
-      showToast(`已添加 ${res.stock.symbol} 到监控列表${formatCloudSyncSuffix(res.cloud_sync)}`);
+      const cashMsg = payload.deduct_cash && payload.shares && payload.avg_cost != null ? "（已从空仓资金扣减）" : "";
+      showToast(`已添加 ${res.stock.symbol} 到监控列表${cashMsg}${formatCloudSyncSuffix(res.cloud_sync)}`);
       $("#add-stock-form").reset();
+      if ($("#add-deduct-cash")) $("#add-deduct-cash").checked = true;
       closeModal();
       loadDashboard();
+      if (state.activeTab === "portfolio") loadPortfolioOverview();
     } catch (err) {
       showToast(`添加失败: ${err.message}`, true);
     }
@@ -1467,6 +1518,8 @@ function initEvents() {
     }
   });
 
+  $("#btn-open-deposit")?.addEventListener("click", openCashflowModal);
+  $("#btn-quick-deposit")?.addEventListener("click", openCashflowModal);
   $("#btn-pf-cashflow")?.addEventListener("click", openCashflowModal);
   $("#btn-close-cashflow")?.addEventListener("click", closeCashflow);
   $("#btn-cancel-cashflow")?.addEventListener("click", closeCashflow);

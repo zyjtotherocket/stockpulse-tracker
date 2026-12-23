@@ -40,6 +40,7 @@ class AddStockRequest(BaseModel):
     threshold_pct: Optional[float] = Field(default=None, ge=0.5, le=50.0)
     shares: Optional[float] = Field(default=None, ge=0.0)
     avg_cost: Optional[float] = Field(default=None, ge=0.0)
+    deduct_cash: bool = Field(default=False, description="Deduct shares*avg_cost from available cash on add")
 
 
 class UpdateStockRequest(BaseModel):
@@ -399,15 +400,40 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
         if shares is not None and shares <= 0:
             shares = None
             avg_cost = None
-        stock = db.add_stock(
-            symbol=req.symbol,
-            market=req.market,
-            name=req.name,
-            keywords=req.keywords,
-            threshold_pct=req.threshold_pct,
-            shares=shares,
-            avg_cost=avg_cost,
-        )
+
+        if req.deduct_cash and shares and avg_cost is not None:
+            # First ensure metadata (name/keywords/threshold) is saved, then execute atomic BUY to deduct cash
+            base_stock = db.add_stock(
+                symbol=req.symbol,
+                market=req.market,
+                name=req.name,
+                keywords=req.keywords,
+                threshold_pct=req.threshold_pct,
+                shares=None,
+                avg_cost=None,
+            )
+            trade_res = db.record_trade(
+                tx_type="BUY",
+                symbol=base_stock["symbol"],
+                market=base_stock["market"],
+                name=req.name,
+                shares=shares,
+                price=avg_cost,
+                fee=0.0,
+                adjust_cash=True,
+                note="添加新标的并扣减空仓资金",
+            )
+            stock = trade_res["stock"] or base_stock
+        else:
+            stock = db.add_stock(
+                symbol=req.symbol,
+                market=req.market,
+                name=req.name,
+                keywords=req.keywords,
+                threshold_pct=req.threshold_pct,
+                shares=shares,
+                avg_cost=avg_cost,
+            )
         # Try fetching an immediate initial quote + 5D sparkline (non-fatal if offline)
         try:
             settings = db.get_settings()
@@ -421,6 +447,7 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
                 db.upsert_sparkline(stock["symbol"], sp[stock["symbol"]])
         except Exception:
             pass
+        _build_dashboard_payload(force_snapshot=True)
         cloud_sync = await sync_to_github_cloud(db, sync_secrets=False)
         return {"ok": True, "stock": stock, "cloud_sync": cloud_sync}
 

@@ -452,7 +452,7 @@ def test_brokerage_cash_trade_and_total_assets_continuity(tmp_path: Path):
         # Deposit $4,000 cash -> Total Assets = $16,000, Cash = $10,000, Total P&L STILL +$2,000 (not distorted!)
         dep_resp = client.post(
             "/api/portfolio/cashflow",
-            json={"tx_type": "DEPOSIT", "currency": "USD", "amount": 4000.0, "note": "转入新资金"},
+            json={"tx_type": "DEPOSIT", "currency": "USD", "amount": 4000.0, "note": "增加空仓资金"},
         )
         assert dep_resp.status_code == 200
         after_dep = client.get("/api/dashboard").json()["summary"]
@@ -460,7 +460,16 @@ def test_brokerage_cash_trade_and_total_assets_continuity(tmp_path: Path):
         assert after_dep["total_cash_usd"] == 10000.0
         assert after_dep["total_pnl_usd"] == 2000.0
 
+        # Add a new stock with deduct_cash=True -> deducts $2,500 from empty cash ($10,000 -> $7,500)
+        buy_new = client.post(
+            "/api/watchlist",
+            json={"symbol": "NEWX", "market": "US", "name": "New Co", "shares": 25.0, "avg_cost": 100.0, "deduct_cash": True},
+        )
+        assert buy_new.status_code == 200
+        acct_after_new = client.get("/api/dashboard").json()["account"]
+        assert acct_after_new["cash_usd"] == 7500.0
+
         # Overview returns transactions & daily equity snapshot
         ov = client.get("/api/portfolio/overview").json()
-        assert len(ov["transactions"]) == 2
+        assert len(ov["transactions"]) == 3
         assert len(ov["equity_snapshots"]) >= 1

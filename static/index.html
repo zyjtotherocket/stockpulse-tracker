@@ -30,7 +30,8 @@
       <div class="topbar-actions">
         <button class="btn btn-secondary" id="btn-refresh-prices">↻ 刷新行情</button>
         <button class="btn btn-secondary" id="btn-refresh-news">📰 扫描资讯</button>
-        <button class="btn btn-secondary" id="btn-open-trade">🛒 记一笔买卖</button>
+        <button class="btn btn-secondary" id="btn-open-deposit">💵 +增加空仓资金</button>
+        <button class="btn btn-secondary" id="btn-open-trade">🛒 增持/卖出</button>
         <button class="btn btn-primary" id="btn-open-add">+ 添加股票</button>
       </div>
     </header>
@@ -38,9 +39,9 @@
     <!-- Summary Strip (Brokerage Asset Hero) -->
     <section class="stats-grid">
       <div class="stat-card stat-card-accent">
-        <span class="stat-label">💰 总资产净值（证券市值 + 可用现金）</span>
+        <span class="stat-label">💰 总资产净值（证券市值 + 空仓资金）</span>
         <strong class="stat-value" id="stat-total-assets">-</strong>
-        <span class="stat-sub" id="stat-assets-sub">证券 - · 现金 - · 汇率 -</span>
+        <span class="stat-sub" id="stat-assets-sub">证券 - · 空仓资金 - · 汇率 -</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">📊 总盈亏 &amp; 总资产收益率（含已实现）</span>
@@ -49,11 +50,14 @@
       </div>
       <div class="stat-card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <span class="stat-label">💵 可用现金余额（USD / JPY）</span>
-          <button type="button" class="link-btn" id="btn-quick-account">校准</button>
+          <span class="stat-label">💵 空仓资金（可用现金 USD / JPY）</span>
+          <span style="display:flex;gap:8px;align-items:center">
+            <button type="button" class="link-btn" id="btn-quick-deposit" style="color:#34d399">+ 增加资金</button>
+            <button type="button" class="link-btn" id="btn-quick-account">校准</button>
+          </span>
         </div>
         <strong class="stat-value" id="stat-cash">-</strong>
-        <span class="stat-sub" id="stat-cash-sub">USD $0 · JPY ¥0 · 现金占比 0%</span>
+        <span class="stat-sub" id="stat-cash-sub">USD $0 · JPY ¥0 · 空仓占比 0%</span>
       </div>
       <div class="stat-card">
         <span class="stat-label">📡 监控标的 / 预警引擎</span>
@@ -131,9 +135,9 @@
           模拟实盘总资产账本：卖出自动回款入现金、买入自动扣减现金，完整核算<strong>证券 + 现金总资产</strong>与<strong>含已实现的总盈亏比例</strong>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn btn-primary btn-sm" id="btn-pf-trade">🛒 记录买入 / 卖出</button>
-          <button class="btn btn-secondary btn-sm" id="btn-pf-cashflow">💵 入金 / 出金 / 分红</button>
-          <button class="btn btn-secondary btn-sm" id="btn-pf-calibrate">⚖️ 校准现金与本金</button>
+          <button class="btn btn-primary btn-sm" id="btn-pf-trade">🛒 增持 / 卖出</button>
+          <button class="btn btn-secondary btn-sm" id="btn-pf-cashflow">💵 + 增加空仓资金 / 出金 / 分红</button>
+          <button class="btn btn-secondary btn-sm" id="btn-pf-calibrate">⚖️ 校准空仓资金与本金</button>
         </div>
       </div>
 
@@ -431,6 +435,9 @@
             <input type="number" id="add-cost" min="0" step="any" placeholder="例如 83.31" />
           </div>
         </div>
+        <div class="checkbox-row" style="margin-bottom:10px">
+          <label><input type="checkbox" id="add-deduct-cash" checked /> 录入持仓时自动从对应币种<strong>空仓资金</strong>中扣减买入金额</label>
+        </div>
         <div class="form-row">
           <label>自定义异动阈值 %（留空则使用全局默认 ±4%）</label>
           <input type="number" id="add-threshold" min="0.5" max="50" step="0.1" placeholder="例如 4.0" />
@@ -464,23 +471,23 @@
   <div class="modal-backdrop hidden" id="trade-modal">
     <div class="modal">
       <div class="modal-header">
-        <h3 id="trade-modal-title">🛒 记录买入 / 卖出（自动联动现金与盈亏）</h3>
+        <h3 id="trade-modal-title">🛒 增持买入 / 减持卖出（自动联动空仓资金）</h3>
         <button class="icon-btn" id="btn-close-trade">✕</button>
       </div>
       <form id="trade-form">
         <div class="form-row-2">
           <div class="form-row">
-            <label>交易方向</label>
+            <label>操作类型</label>
             <select id="tr-side">
-              <option value="SELL">🔴 卖出 (SELL · 回款进现金)</option>
-              <option value="BUY">🟢 买入 (BUY · 扣减现金并算均价)</option>
+              <option value="BUY">🟢 增持 / 买入（自动扣减空仓资金并重算均价）</option>
+              <option value="SELL">🔴 减持 / 卖出（卖出回款自动进入空仓资金）</option>
             </select>
           </div>
           <div class="form-row">
             <label>市场</label>
             <select id="tr-market">
-              <option value="US">🇺🇸 美股 (USD)</option>
-              <option value="JP">🇯🇵 日股 (JPY)</option>
+              <option value="US">🇺🇸 美股 (USD 空仓资金)</option>
+              <option value="JP">🇯🇵 日股 (JPY 空仓资金)</option>
             </select>
           </div>
         </div>
@@ -496,7 +503,7 @@
         </div>
         <div class="form-row-3">
           <div class="form-row">
-            <label>成交股数</label>
+            <label>增持 / 卖出股数</label>
             <input type="number" id="tr-shares" min="0.0001" step="any" placeholder="例如 46" required />
           </div>
           <div class="form-row">
@@ -509,13 +516,13 @@
           </div>
         </div>
         <div class="checkbox-row" style="margin-bottom:10px">
-          <label><input type="checkbox" id="tr-adjust-cash" checked /> 自动同步增减对应币种的可用现金余额（推荐勾选）</label>
+          <label><input type="checkbox" id="tr-adjust-cash" checked /> 同步联动对应币种的<strong>空仓资金</strong>余额（增持扣款 / 卖出回款）</label>
         </div>
         <div class="form-row">
           <label>备注（可选）</label>
-          <input type="text" id="tr-note" placeholder="例如 止盈减仓 / 逢低补仓" />
+          <input type="text" id="tr-note" placeholder="例如 止盈卖出 / 逢低增持" />
         </div>
-        <div id="tr-preview" class="toolbar-hint" style="margin-bottom:8px;color:#93c5fd"></div>
+        <div id="tr-preview" class="toolbar-hint" style="margin-bottom:8px;color:#93c5fd;line-height:1.5"></div>
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary" id="btn-cancel-trade">取消</button>
           <button type="submit" class="btn btn-primary">确认记账并同步云端</button>
@@ -528,7 +535,7 @@
   <div class="modal-backdrop hidden" id="cashflow-modal">
     <div class="modal">
       <div class="modal-header">
-        <h3>💵 记录入金 / 出金 / 分红</h3>
+        <h3>💵 增加空仓资金 / 资金提取 / 分红</h3>
         <button class="icon-btn" id="btn-close-cashflow">✕</button>
       </div>
       <form id="cashflow-form">
@@ -536,9 +543,9 @@
           <div class="form-row">
             <label>资金类型</label>
             <select id="cf-type">
-              <option value="DEPOSIT">📥 入金（增加现金和本金，不影响收益率）</option>
-              <option value="WITHDRAW">📤 出金（扣减现金和本金，不影响收益率）</option>
-              <option value="DIVIDEND">🎁 现金分红（增加现金并计入已实现收益）</option>
+              <option value="DEPOSIT">📥 增加空仓资金 / 入金（增加可用现金与本金，不扭曲收益率）</option>
+              <option value="WITHDRAW">📤 提取空仓资金 / 出金（减少可用现金与本金，不扭曲收益率）</option>
+              <option value="DIVIDEND">🎁 现金分红（增加空仓资金并计入已实现收益）</option>
             </select>
           </div>
           <div class="form-row">
