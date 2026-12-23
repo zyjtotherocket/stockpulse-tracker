@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.alert_engine import commit_price_alert_state, compute_alert_level, evaluate_price_alert
+from app.cloud_sync import build_portfolio_payload
 from app.config import AppSettings
 from app.database import Database
 from app.main import create_app
@@ -15,6 +16,7 @@ from app.market_hours import get_market_status, infer_market, normalize_symbol
 from app.news_filter import assign_push_tier, is_similar_title, score_with_rules
 from app.notifier import format_news_digest_html, format_opportunity_report_messages, format_price_alert_html
 from app.price_fetcher import parse_yahoo_chart_payload
+from cloud_tick import sync_portfolio_to_db
 
 
 def test_symbol_normalization_and_market_inference():
@@ -366,3 +368,99 @@ def test_fastapi_endpoints_crud(tmp_path: Path):
         assert "产品研发与商业化" in msgs[1][1]
         assert "Fwd PE 21.5" in msgs[1][1]
         assert "防御轮动" in msgs[0][1]
+
+
+def test_cloud_sync_payload_and_position_clear(tmp_path: Path):
+    db = Database(tmp_path / "sync.db")
+    db.update_settings({"github_sync_token": "secret_pat_123", "llm_api_key": "secret_llm_456"})
+    db.add_stock(symbol="SOXL", market="US", name="SOXL", shares=46.0, avg_cost=56.37)
+    db.add_stock(symbol="GGLL", market="US", name="GGLL", shares=9.0, avg_cost=66.73)
+
+    # Simulate clearing SOXL to 0 shares and updating GGLL
+    db.update_stock("SOXL", {"shares": 0.0, "avg_cost": 0.0})
+    db.update_stock("GGLL", {"shares": 39.0, "avg_cost": 56.77})
+
+    payload = build_portfolio_payload(db)
+    # Secrets must never leak into exported portfolio payload
+    assert "github_sync_token" not in payload["settings"]
+    assert "llm_api_key" not in payload["settings"]
+    wl_map = {w["symbol"]: w for w in payload["watchlist"]}
+    assert wl_map["SOXL"]["shares"] is None
+    assert wl_map["SOXL"]["avg_cost"] is None
+    assert wl_map["GGLL"]["shares"] == 39.0
+    assert wl_map["GGLL"]["avg_cost"] == 56.77
+
+    # Cloud cached DB previously had SOXL=46 shares; syncing payload must clear SOXL to None!
+    cloud_db = Database(tmp_path / "cloud_cached.db")
+    cloud_db.add_stock(symbol="SOXL", market="US", name="SOXL", shares=46.0, avg_cost=56.37)
+    sync_portfolio_to_db(cloud_db, payload)
+    cloud_wl = {w["symbol"]: w for w in cloud_db.list_watchlist(enabled_only=False)}
+    assert cloud_wl["SOXL"]["shares"] is None
+    assert cloud_wl["SOXL"]["avg_cost"] is None
+    assert cloud_wl["GGLL"]["shares"] == 39.0
+
+
+def test_brokerage_cash_trade_and_total_assets_continuity(tmp_path: Path):
+    """Selling a stock must credit cash, book realized P&L, and keep Total Assets & Return % continuous."""
+    app = create_app(db_path=tmp_path / "broker.db", start_scheduler=False)
+    db: Database = app.state.db
+    with TestClient(app) as client:
+        # Clear default watchlist and set up 100 shares of TEST @ $100 (live price $120 -> +$2,000 unrealized)
+        for row in db.list_watchlist(enabled_only=False):
+            db.remove_stock(row["symbol"])
+        db.add_stock(symbol="TEST", market="US", name="Test Corp", shares=100.0, avg_cost=100.0)
+        db.upsert_quote(
+            {
+                "symbol": "TEST",
+                "price": 120.0,
+                "previous_close": 115.0,
+                "change": 5.0,
+                "change_pct": 4.35,
+                "currency": "USD",
+            }
+        )
+
+        # Before selling: Total Assets = $12,000, Total P&L = +$2,000 (+20.0%), Cash = $0
+        before = client.get("/api/dashboard").json()["summary"]
+        assert before["total_assets_usd"] == 12000.0
+        assert before["total_cash_usd"] == 0.0
+        assert before["total_pnl_usd"] == 2000.0
+        assert before["total_pnl_pct"] == 20.0
+        assert before["today_pnl_usd"] == 500.0
+
+        # Sell 50 shares @ $120 -> receives $6,000 cash, books +$1,000 realized P&L, keeps 50 shares
+        sell_resp = client.post(
+            "/api/portfolio/trade",
+            json={"tx_type": "SELL", "symbol": "TEST", "market": "US", "shares": 50.0, "price": 120.0, "fee": 0.0},
+        )
+        assert sell_resp.status_code == 200
+        assert sell_resp.json()["transaction"]["realized_pnl"] == 1000.0
+
+        # After selling: Total Assets STILL $12,000 ($6k stock + $6k cash), Total P&L STILL +$2,000 (+20.0%)!
+        after = client.get("/api/dashboard").json()
+        s = after["summary"]
+        assert s["stock_value_usd"] == 6000.0
+        assert s["total_cash_usd"] == 6000.0
+        assert s["total_assets_usd"] == 12000.0
+        assert s["unrealized_pnl_usd"] == 1000.0
+        assert s["realized_pnl_usd"] == 1000.0
+        assert s["total_pnl_usd"] == 2000.0
+        assert s["total_pnl_pct"] == 20.0
+        assert s["cash_weight_pct"] == 50.0
+        assert after["watchlist"][0]["position_weight_pct"] == 50.0
+
+        # Deposit $4,000 cash -> Total Assets = $16,000, Cash = $10,000, Total P&L STILL +$2,000 (not distorted!)
+        dep_resp = client.post(
+            "/api/portfolio/cashflow",
+            json={"tx_type": "DEPOSIT", "currency": "USD", "amount": 4000.0, "note": "转入新资金"},
+        )
+        assert dep_resp.status_code == 200
+        after_dep = client.get("/api/dashboard").json()["summary"]
+        assert after_dep["total_assets_usd"] == 16000.0
+        assert after_dep["total_cash_usd"] == 10000.0
+        assert after_dep["total_pnl_usd"] == 2000.0
+
+        # Overview returns transactions & daily equity snapshot
+        ov = client.get("/api/portfolio/overview").json()
+        assert len(ov["transactions"]) == 2
+        assert len(ov["equity_snapshots"]) >= 1

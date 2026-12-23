@@ -144,7 +144,56 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_opp_created ON opportunity_reports(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS portfolio_account (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    cash_usd REAL NOT NULL DEFAULT 0.0,
+                    cash_jpy REAL NOT NULL DEFAULT 0.0,
+                    realized_pnl_usd REAL NOT NULL DEFAULT 0.0,
+                    realized_pnl_jpy REAL NOT NULL DEFAULT 0.0,
+                    net_deposit_usd REAL,
+                    net_deposit_jpy REAL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tx_type TEXT NOT NULL,
+                    symbol TEXT,
+                    market TEXT,
+                    currency TEXT NOT NULL DEFAULT 'USD',
+                    shares REAL,
+                    price REAL,
+                    fee REAL NOT NULL DEFAULT 0.0,
+                    cash_delta REAL NOT NULL DEFAULT 0.0,
+                    realized_pnl REAL,
+                    note TEXT NOT NULL DEFAULT '',
+                    tx_date TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(tx_date DESC, id DESC);
+
+                CREATE TABLE IF NOT EXISTS equity_snapshots (
+                    snapshot_date TEXT PRIMARY KEY,
+                    total_assets_usd REAL NOT NULL,
+                    stock_value_usd REAL NOT NULL,
+                    cash_value_usd REAL NOT NULL,
+                    total_pnl_usd REAL NOT NULL,
+                    total_pnl_pct REAL NOT NULL,
+                    usdjpy_rate REAL NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
+            )
+            # Ensure singleton portfolio_account row exists
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO portfolio_account (
+                    id, cash_usd, cash_jpy, realized_pnl_usd, realized_pnl_jpy, updated_at
+                ) VALUES (1, 0.0, 0.0, 0.0, 0.0, ?)
+                """,
+                (utc_now_iso(),),
             )
             # Safe schema migration for existing DBs
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(watchlist)").fetchall()}
@@ -549,3 +598,282 @@ class Database:
                     d["report"] = {}
                 out.append(d)
             return out
+
+    # ---------------- Brokerage Cash Account, Trade Ledger & Equity Curve ----------------
+    def get_portfolio_account(self) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM portfolio_account WHERE id=1").fetchone()
+            if not row:
+                now = utc_now_iso()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO portfolio_account (
+                        id, cash_usd, cash_jpy, realized_pnl_usd, realized_pnl_jpy, updated_at
+                    ) VALUES (1, 0.0, 0.0, 0.0, 0.0, ?)
+                    """,
+                    (now,),
+                )
+                row = conn.execute("SELECT * FROM portfolio_account WHERE id=1").fetchone()
+            return dict(row)
+
+    def update_portfolio_account(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        allowed = {
+            "cash_usd",
+            "cash_jpy",
+            "realized_pnl_usd",
+            "realized_pnl_jpy",
+            "net_deposit_usd",
+            "net_deposit_jpy",
+        }
+        filtered = {k: v for k, v in updates.items() if k in allowed}
+        if not filtered:
+            return self.get_portfolio_account()
+        filtered["updated_at"] = utc_now_iso()
+        cols = ", ".join(f"{k}=?" for k in filtered.keys())
+        vals = list(filtered.values())
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE portfolio_account SET {cols} WHERE id=1", vals)
+            row = conn.execute("SELECT * FROM portfolio_account WHERE id=1").fetchone()
+            return dict(row)
+
+    def record_trade(
+        self,
+        tx_type: str,
+        symbol: str,
+        shares: float,
+        price: float,
+        fee: float = 0.0,
+        market: Optional[str] = None,
+        name: str = "",
+        adjust_cash: bool = True,
+        note: str = "",
+        tx_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically execute a paper-trading BUY or SELL, updating position, cash, realized P&L & ledger."""
+        side = tx_type.strip().upper()
+        if side not in {"BUY", "SELL"}:
+            raise ValueError("tx_type 必须为 BUY 或 SELL")
+        if shares <= 0 or price < 0 or fee < 0:
+            raise ValueError("股数必须大于 0，成交价和手续费不能为负数")
+
+        mkt = (market or infer_market(symbol)).upper()
+        norm_sym = normalize_symbol(symbol, mkt)
+        currency = "JPY" if mkt == "JP" else "USD"
+        now = utc_now_iso()
+        t_date = (tx_date or now[:10]).strip()
+
+        with self._lock, self._connect() as conn:
+            acct = dict(conn.execute("SELECT * FROM portfolio_account WHERE id=1").fetchone())
+            row = conn.execute("SELECT * FROM watchlist WHERE symbol=?", (norm_sym,)).fetchone()
+            old_shares = float(row["shares"]) if (row and row["shares"] is not None) else 0.0
+            old_cost = float(row["avg_cost"]) if (row and row["avg_cost"] is not None) else 0.0
+
+            realized_pnl: Optional[float] = None
+            cash_delta = 0.0
+
+            if side == "BUY":
+                gross_cost = shares * price + fee
+                new_shares = round(old_shares + shares, 6)
+                total_cost_basis = (old_shares * old_cost) + gross_cost
+                new_avg_cost = round(total_cost_basis / new_shares, 4) if new_shares > 0 else price
+                cash_delta = -round(gross_cost, 4) if adjust_cash else 0.0
+
+                if row:
+                    conn.execute(
+                        "UPDATE watchlist SET shares=?, avg_cost=?, enabled=1 WHERE symbol=?",
+                        (new_shares, new_avg_cost, norm_sym),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO watchlist (symbol, market, name, keywords, threshold_pct, shares, avg_cost, enabled, created_at)
+                        VALUES (?, ?, ?, '', NULL, ?, ?, 1, ?)
+                        """,
+                        (norm_sym, mkt, name.strip(), new_shares, new_avg_cost, now),
+                    )
+            else:  # SELL
+                if old_shares > 0 and shares > old_shares + 1e-6:
+                    raise ValueError(f"卖出股数 ({shares:g}) 不能超过当前持仓 ({old_shares:g} 股)")
+                proceeds = shares * price - fee
+                cash_delta = round(proceeds, 4) if adjust_cash else 0.0
+                if old_shares > 0 and old_cost > 0:
+                    realized_pnl = round((price - old_cost) * shares - fee, 4)
+                else:
+                    realized_pnl = 0.0
+
+                rem_shares = round(old_shares - shares, 6)
+                if row:
+                    if rem_shares <= 1e-6:
+                        conn.execute(
+                            "UPDATE watchlist SET shares=NULL, avg_cost=NULL WHERE symbol=?",
+                            (norm_sym,),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE watchlist SET shares=? WHERE symbol=?",
+                            (rem_shares, norm_sym),
+                        )
+
+            # Update multi-currency cash & realized P&L atomically
+            cash_col = "cash_jpy" if currency == "JPY" else "cash_usd"
+            rpnl_col = "realized_pnl_jpy" if currency == "JPY" else "realized_pnl_usd"
+            new_cash = round(float(acct[cash_col]) + cash_delta, 4)
+            new_rpnl = round(float(acct[rpnl_col]) + (realized_pnl or 0.0), 4)
+            conn.execute(
+                f"UPDATE portfolio_account SET {cash_col}=?, {rpnl_col}=?, updated_at=? WHERE id=1",
+                (new_cash, new_rpnl, now),
+            )
+
+            cur = conn.execute(
+                """
+                INSERT INTO transactions (
+                    tx_type, symbol, market, currency, shares, price, fee,
+                    cash_delta, realized_pnl, note, tx_date, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    side,
+                    norm_sym,
+                    mkt,
+                    currency,
+                    shares,
+                    price,
+                    fee,
+                    cash_delta,
+                    realized_pnl,
+                    note.strip(),
+                    t_date,
+                    now,
+                ),
+            )
+            tx = dict(conn.execute("SELECT * FROM transactions WHERE id=?", (cur.lastrowid,)).fetchone())
+            updated_acct = dict(conn.execute("SELECT * FROM portfolio_account WHERE id=1").fetchone())
+            updated_stock = conn.execute("SELECT * FROM watchlist WHERE symbol=?", (norm_sym,)).fetchone()
+            return {
+                "transaction": tx,
+                "account": updated_acct,
+                "stock": dict(updated_stock) if updated_stock else None,
+            }
+
+    def record_cashflow(
+        self,
+        tx_type: str,
+        currency: str,
+        amount: float,
+        symbol: Optional[str] = None,
+        note: str = "",
+        tx_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record DEPOSIT, WITHDRAW, or DIVIDEND and update cash & net deposit / realized P&L."""
+        kind = tx_type.strip().upper()
+        if kind not in {"DEPOSIT", "WITHDRAW", "DIVIDEND"}:
+            raise ValueError("tx_type 必须为 DEPOSIT / WITHDRAW / DIVIDEND")
+        cur_code = currency.strip().upper()
+        if cur_code not in {"USD", "JPY"}:
+            raise ValueError("币种必须为 USD 或 JPY")
+        if amount <= 0:
+            raise ValueError("金额必须大于 0")
+
+        now = utc_now_iso()
+        t_date = (tx_date or now[:10]).strip()
+        cash_delta = round(-amount if kind == "WITHDRAW" else amount, 4)
+        realized_pnl = round(amount, 4) if kind == "DIVIDEND" else None
+        norm_sym = normalize_symbol(symbol, "JP" if cur_code == "JPY" else "US") if symbol and symbol.strip() else None
+
+        with self._lock, self._connect() as conn:
+            acct = dict(conn.execute("SELECT * FROM portfolio_account WHERE id=1").fetchone())
+            cash_col = "cash_jpy" if cur_code == "JPY" else "cash_usd"
+            dep_col = "net_deposit_jpy" if cur_code == "JPY" else "net_deposit_usd"
+            rpnl_col = "realized_pnl_jpy" if cur_code == "JPY" else "realized_pnl_usd"
+
+            new_cash = round(float(acct[cash_col]) + cash_delta, 4)
+            new_rpnl = round(float(acct[rpnl_col]) + (realized_pnl or 0.0), 4)
+            new_dep = acct[dep_col]
+            if kind in {"DEPOSIT", "WITHDRAW"} and new_dep is not None:
+                new_dep = round(float(new_dep) + cash_delta, 4)
+
+            conn.execute(
+                f"UPDATE portfolio_account SET {cash_col}=?, {rpnl_col}=?, {dep_col}=?, updated_at=? WHERE id=1",
+                (new_cash, new_rpnl, new_dep, now),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO transactions (
+                    tx_type, symbol, market, currency, shares, price, fee,
+                    cash_delta, realized_pnl, note, tx_date, created_at
+                ) VALUES (?, ?, ?, ?, NULL, NULL, 0.0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    kind,
+                    norm_sym,
+                    ("JP" if cur_code == "JPY" else "US") if norm_sym else None,
+                    cur_code,
+                    cash_delta,
+                    realized_pnl,
+                    note.strip(),
+                    t_date,
+                    now,
+                ),
+            )
+            tx = dict(conn.execute("SELECT * FROM transactions WHERE id=?", (cur.lastrowid,)).fetchone())
+            updated_acct = dict(conn.execute("SELECT * FROM portfolio_account WHERE id=1").fetchone())
+            return {"transaction": tx, "account": updated_acct}
+
+    def list_transactions(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM transactions ORDER BY tx_date DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_transaction(self, tx_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
+            return cur.rowcount > 0
+
+    def upsert_equity_snapshot(
+        self,
+        snapshot_date: str,
+        total_assets_usd: float,
+        stock_value_usd: float,
+        cash_value_usd: float,
+        total_pnl_usd: float,
+        total_pnl_pct: float,
+        usdjpy_rate: float,
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO equity_snapshots (
+                    snapshot_date, total_assets_usd, stock_value_usd, cash_value_usd,
+                    total_pnl_usd, total_pnl_pct, usdjpy_rate, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(snapshot_date) DO UPDATE SET
+                    total_assets_usd=excluded.total_assets_usd,
+                    stock_value_usd=excluded.stock_value_usd,
+                    cash_value_usd=excluded.cash_value_usd,
+                    total_pnl_usd=excluded.total_pnl_usd,
+                    total_pnl_pct=excluded.total_pnl_pct,
+                    usdjpy_rate=excluded.usdjpy_rate,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    snapshot_date,
+                    round(total_assets_usd, 2),
+                    round(stock_value_usd, 2),
+                    round(cash_value_usd, 2),
+                    round(total_pnl_usd, 2),
+                    round(total_pnl_pct, 2),
+                    round(usdjpy_rate, 4),
+                    utc_now_iso(),
+                ),
+            )
+
+    def list_equity_snapshots(self, limit: int = 90) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM equity_snapshots ORDER BY snapshot_date ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]

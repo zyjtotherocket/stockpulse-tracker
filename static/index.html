@@ -30,37 +30,57 @@
       <div class="topbar-actions">
         <button class="btn btn-secondary" id="btn-refresh-prices">↻ 刷新行情</button>
         <button class="btn btn-secondary" id="btn-refresh-news">📰 扫描资讯</button>
+        <button class="btn btn-secondary" id="btn-open-trade">🛒 记一笔买卖</button>
         <button class="btn btn-primary" id="btn-open-add">+ 添加股票</button>
       </div>
     </header>
 
-    <!-- Summary Strip -->
+    <!-- Summary Strip (Brokerage Asset Hero) -->
     <section class="stats-grid">
       <div class="stat-card stat-card-accent">
-        <span class="stat-label">💰 实时持仓总资产（美股 + 日股折合）</span>
+        <span class="stat-label">💰 总资产净值（证券市值 + 可用现金）</span>
         <strong class="stat-value" id="stat-total-assets">-</strong>
-        <span class="stat-sub" id="stat-assets-sub">折合日元 - · 汇率 -</span>
+        <span class="stat-sub" id="stat-assets-sub">证券 - · 现金 - · 汇率 -</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">📊 实时持仓总浮盈亏</span>
+        <span class="stat-label">📊 总盈亏 &amp; 总资产收益率（含已实现）</span>
         <strong class="stat-value" id="stat-pnl">-</strong>
-        <span class="stat-sub" id="stat-pnl-sub">USD - · JPY -</span>
+        <span class="stat-sub" id="stat-pnl-sub">今日 - · 浮盈 - · 已实现 -</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">📨 监控标的 / Telegram</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span class="stat-label">💵 可用现金余额（USD / JPY）</span>
+          <button type="button" class="link-btn" id="btn-quick-account">校准</button>
+        </div>
+        <strong class="stat-value" id="stat-cash">-</strong>
+        <span class="stat-sub" id="stat-cash-sub">USD $0 · JPY ¥0 · 现金占比 0%</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">📡 监控标的 / 预警引擎</span>
         <strong class="stat-value" id="stat-tg">-</strong>
-        <span class="stat-sub" id="stat-last-sync">美股 - · 日股 - · 上次同步 -</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">🧠 预警引擎 / 异动阈值</span>
-        <strong class="stat-value" id="stat-llm">-</strong>
         <span class="stat-sub" id="stat-news-sync">阈值 ±4.0% · 扫讯: -</span>
+      </div>
+    </section>
+
+    <!-- Visual Asset Allocation Bar (US Stocks | JP Stocks | Cash) -->
+    <section class="alloc-strip" id="alloc-strip">
+      <div class="alloc-bar">
+        <div class="alloc-seg alloc-us" id="alloc-seg-us" style="width:0%"></div>
+        <div class="alloc-seg alloc-jp" id="alloc-seg-jp" style="width:0%"></div>
+        <div class="alloc-seg alloc-cash" id="alloc-seg-cash" style="width:0%"></div>
+      </div>
+      <div class="alloc-legend" id="alloc-legend">
+        <span><i class="dot dot-us"></i> 美股仓位 -</span>
+        <span><i class="dot dot-jp"></i> 日股仓位 -</span>
+        <span><i class="dot dot-cash"></i> 可用现金 -</span>
+        <span style="margin-left:auto;color:#8ea0bc" id="alloc-today-summary">今日盈亏 -</span>
       </div>
     </section>
 
     <!-- Navigation Tabs -->
     <nav class="tabs">
       <button class="tab active" data-tab="watchlist">📈 实时自选股</button>
+      <button class="tab" data-tab="portfolio">💼 资产与交易</button>
       <button class="tab" data-tab="opportunities">🧭 每日机会挖掘</button>
       <button class="tab" data-tab="news">🔥 高权重资讯 &amp; 传闻</button>
       <button class="tab" data-tab="alerts">🔔 推送记录</button>
@@ -75,7 +95,10 @@
           <button class="chip" data-mkt="US">🇺🇸 美股 (US)</button>
           <button class="chip" data-mkt="JP">🇯🇵 日股 (JP)</button>
         </div>
-        <div class="toolbar-hint">日股支持直接输入 4 位代码（如 <code>7203</code> 会自动转为 <code>7203.T</code>）</div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <span class="toolbar-hint" id="cloud-sync-badge" title="仪表盘增删改持仓会自动同步至云端推送器">☁️ 云端同步状态加载中...</span>
+          <button class="btn btn-secondary btn-sm" id="btn-cloud-sync-top" type="button">☁️ 同步持仓到云端</button>
+        </div>
       </div>
 
       <div class="table-wrap">
@@ -96,6 +119,59 @@
           </thead>
           <tbody id="watchlist-body">
             <tr><td colspan="10" class="empty-row">正在拉取实时行情...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+
+    <!-- TAB 1.2: BROKERAGE ASSET CENTER & LEDGER -->
+    <main class="tab-panel" id="panel-portfolio">
+      <div class="panel-toolbar">
+        <div class="toolbar-hint">
+          模拟实盘总资产账本：卖出自动回款入现金、买入自动扣减现金，完整核算<strong>证券 + 现金总资产</strong>与<strong>含已实现的总盈亏比例</strong>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-primary btn-sm" id="btn-pf-trade">🛒 记录买入 / 卖出</button>
+          <button class="btn btn-secondary btn-sm" id="btn-pf-cashflow">💵 入金 / 出金 / 分红</button>
+          <button class="btn btn-secondary btn-sm" id="btn-pf-calibrate">⚖️ 校准现金与本金</button>
+        </div>
+      </div>
+
+      <!-- Multi-currency brokerage sub-account cards -->
+      <div class="pf-accounts-grid" id="pf-accounts-grid"></div>
+
+      <!-- Total Assets & Return Curve -->
+      <div class="pf-chart-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <h4 style="margin:0;font-size:14px">📈 总资产净值走势（含持仓 + 现金，每日自动快照）</h4>
+          <span class="toolbar-hint" id="pf-curve-meta">-</span>
+        </div>
+        <div id="pf-curve-wrap" class="pf-curve-wrap">
+          <div class="empty-card">每日打开看板将自动记录总资产净值走势。</div>
+        </div>
+      </div>
+
+      <!-- Transaction & Cashflow Ledger -->
+      <div class="table-wrap" style="margin-top:16px">
+        <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
+          <strong style="font-size:14px">🧾 交易与资金流水记录</strong>
+          <span class="toolbar-hint" id="pf-tx-count">共 0 笔记录</span>
+        </div>
+        <table class="stock-table">
+          <thead>
+            <tr>
+              <th>日期</th>
+              <th>类型</th>
+              <th>标的</th>
+              <th class="num">数量 × 成交价</th>
+              <th class="num">现金变动</th>
+              <th class="num">已实现盈亏</th>
+              <th>备注</th>
+              <th class="num">操作</th>
+            </tr>
+          </thead>
+          <tbody id="pf-tx-body">
+            <tr><td colspan="8" class="empty-row">暂无交易或出入金流水。点击上方「🛒 记录买入 / 卖出」或「⚖️ 校准现金与本金」开始记账。</td></tr>
           </tbody>
         </table>
       </div>
@@ -287,8 +363,29 @@
             </div>
           </div>
 
+          <hr class="divider" />
+          <h4>☁️ 云端推送器实时同步（GitHub Actions）</h4>
+          <p class="help-text">
+            填好后，以后每次你在看板里<strong>修改持仓股数、成本、清仓、增删股票或改设置</strong>，都会自动加密更新 GitHub 云端 <code>PORTFOLIO_JSON</code>，云端推送器立刻与看板保持 100% 一致（Token 仅本地加密保存，不会上传）。<br />
+            Token 只需 GitHub Fine-grained PAT 的 <code>Secrets: Read and write</code> 权限，有效期建议选 <strong>No expiration / 1 年</strong>。
+          </p>
+          <div class="form-row-2">
+            <div class="form-row">
+              <label>GitHub 仓库（owner/repo）</label>
+              <input type="text" id="set-gh-repo" placeholder="zyjtotherocket/stockpulse-tracker" />
+            </div>
+            <div class="form-row">
+              <label>GitHub 同步 Token（仅本地保存）</label>
+              <input type="password" id="set-gh-token" placeholder="github_pat_... 或 ghp_..." autocomplete="off" />
+            </div>
+          </div>
+          <div class="form-actions-inline" style="align-items:center;gap:12px">
+            <button type="button" class="btn btn-secondary" id="btn-cloud-sync-now">☁️ 立即同步持仓到云端</button>
+            <span class="help-text" id="cloud-sync-detail" style="margin:0">-</span>
+          </div>
+
           <div class="settings-footer">
-            <button type="submit" class="btn btn-primary btn-lg">💾 保存全部设置</button>
+            <button type="submit" class="btn btn-primary btn-lg">💾 保存全部设置并同步云端</button>
           </div>
         </section>
       </form>
@@ -360,6 +457,176 @@
         <button type="button" class="btn btn-secondary" id="btn-push-analysis">📨 推送此分析到 Telegram</button>
         <button type="button" class="btn btn-primary" id="btn-done-analysis">关闭</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Trade Modal (BUY / SELL paper trading) -->
+  <div class="modal-backdrop hidden" id="trade-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="trade-modal-title">🛒 记录买入 / 卖出（自动联动现金与盈亏）</h3>
+        <button class="icon-btn" id="btn-close-trade">✕</button>
+      </div>
+      <form id="trade-form">
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>交易方向</label>
+            <select id="tr-side">
+              <option value="SELL">🔴 卖出 (SELL · 回款进现金)</option>
+              <option value="BUY">🟢 买入 (BUY · 扣减现金并算均价)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>市场</label>
+            <select id="tr-market">
+              <option value="US">🇺🇸 美股 (USD)</option>
+              <option value="JP">🇯🇵 日股 (JPY)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>股票代码</label>
+            <input type="text" id="tr-symbol" placeholder="例如 GOOGL / SOXL / 6902" required />
+          </div>
+          <div class="form-row">
+            <label>交易日期</label>
+            <input type="date" id="tr-date" />
+          </div>
+        </div>
+        <div class="form-row-3">
+          <div class="form-row">
+            <label>成交股数</label>
+            <input type="number" id="tr-shares" min="0.0001" step="any" placeholder="例如 46" required />
+          </div>
+          <div class="form-row">
+            <label>成交单价</label>
+            <input type="number" id="tr-price" min="0" step="any" placeholder="例如 62.5" required />
+          </div>
+          <div class="form-row">
+            <label>手续费（可选）</label>
+            <input type="number" id="tr-fee" min="0" step="any" value="0" />
+          </div>
+        </div>
+        <div class="checkbox-row" style="margin-bottom:10px">
+          <label><input type="checkbox" id="tr-adjust-cash" checked /> 自动同步增减对应币种的可用现金余额（推荐勾选）</label>
+        </div>
+        <div class="form-row">
+          <label>备注（可选）</label>
+          <input type="text" id="tr-note" placeholder="例如 止盈减仓 / 逢低补仓" />
+        </div>
+        <div id="tr-preview" class="toolbar-hint" style="margin-bottom:8px;color:#93c5fd"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-trade">取消</button>
+          <button type="submit" class="btn btn-primary">确认记账并同步云端</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Cashflow Modal (DEPOSIT / WITHDRAW / DIVIDEND) -->
+  <div class="modal-backdrop hidden" id="cashflow-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>💵 记录入金 / 出金 / 分红</h3>
+        <button class="icon-btn" id="btn-close-cashflow">✕</button>
+      </div>
+      <form id="cashflow-form">
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>资金类型</label>
+            <select id="cf-type">
+              <option value="DEPOSIT">📥 入金（增加现金和本金，不影响收益率）</option>
+              <option value="WITHDRAW">📤 出金（扣减现金和本金，不影响收益率）</option>
+              <option value="DIVIDEND">🎁 现金分红（增加现金并计入已实现收益）</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label>币种</label>
+            <select id="cf-currency">
+              <option value="USD">🇺🇸 美元 (USD)</option>
+              <option value="JPY">🇯🇵 日元 (JPY)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>金额</label>
+            <input type="number" id="cf-amount" min="0.01" step="any" placeholder="例如 5000" required />
+          </div>
+          <div class="form-row">
+            <label>日期</label>
+            <input type="date" id="cf-date" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>关联股票代码（仅分红可选）</label>
+            <input type="text" id="cf-symbol" placeholder="例如 6902.T 或 GOOGL" />
+          </div>
+          <div class="form-row">
+            <label>备注（可选）</label>
+            <input type="text" id="cf-note" placeholder="例如 银行转入 / 季度分红" />
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-cashflow">取消</button>
+          <button type="submit" class="btn btn-primary">确认记账</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Calibrate Brokerage Cash & Realized P&L Modal -->
+  <div class="modal-backdrop hidden" id="account-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>⚖️ 校准实盘可用现金、已实现盈亏与本金</h3>
+        <button class="icon-btn" id="btn-close-account">✕</button>
+      </div>
+      <form id="account-form">
+        <p class="help-text" style="margin-top:0">
+          直接对照你的券商 App 填入当前剩余现金（比如卖出 SOXL 后的美元余额）与历史已实现盈亏，总资产与总收益率会立刻 1:1 对齐！
+        </p>
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>🇺🇸 美元可用现金 (USD)</label>
+            <input type="number" id="acc-cash-usd" step="any" placeholder="例如 2850.00" />
+          </div>
+          <div class="form-row">
+            <label>🇯🇵 日元可用现金 (JPY)</label>
+            <input type="number" id="acc-cash-jpy" step="any" placeholder="例如 150000" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>🇺🇸 累计已实现盈亏 (USD，亏损填负数)</label>
+            <input type="number" id="acc-rpnl-usd" step="any" placeholder="例如 -320.50 或 +450.00" />
+          </div>
+          <div class="form-row">
+            <label>🇯🇵 累计已实现盈亏 (JPY，亏损填负数)</label>
+            <input type="number" id="acc-rpnl-jpy" step="any" placeholder="例如 0" />
+          </div>
+        </div>
+        <hr class="divider" />
+        <p class="help-text" style="margin-top:0">
+          <strong>可选高级项：</strong>如果你记得自己一共往券商账户净转入过多少本金，填在下方（总盈亏 = 总资产 - 净入金）；<strong>留空</strong>则自动按「当前持仓成本 + 可用现金 - 已实现盈亏」精确推算总本金。
+        </p>
+        <div class="form-row-2">
+          <div class="form-row">
+            <label>累计净入金本金 (USD，可留空自动算)</label>
+            <input type="number" id="acc-dep-usd" step="any" placeholder="留空自动推算" />
+          </div>
+          <div class="form-row">
+            <label>累计净入金本金 (JPY，可留空自动算)</label>
+            <input type="number" id="acc-dep-jpy" step="any" placeholder="留空自动推算" />
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-account">取消</button>
+          <button type="submit" class="btn btn-primary">💾 保存校准并同步云端</button>
+        </div>
+      </form>
     </div>
   </div>
 

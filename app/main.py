@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -14,8 +16,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.cloud_sync import get_cloud_sync_status, sync_to_github_cloud
 from app.database import Database
-from app.market_hours import get_all_market_statuses
+from app.market_hours import JP_TZ, get_all_market_statuses
 from app.notifier import detect_telegram_chat_id, dispatch_notification, format_price_alert_html
 from app.price_analyzer import generate_rapid_price_analysis
 from app.price_fetcher import fetch_all_quotes, fetch_all_sparklines
@@ -74,10 +77,44 @@ class UpdateSettingsRequest(BaseModel):
     llm_base_url: Optional[str] = None
     opportunity_report_enabled: Optional[bool] = None
     opportunity_report_hour_jst: Optional[int] = None
+    github_sync_repo: Optional[str] = None
+    github_sync_token: Optional[str] = None
 
 
 class DetectTelegramRequest(BaseModel):
     bot_token: Optional[str] = None
+
+
+class UpdateAccountRequest(BaseModel):
+    cash_usd: Optional[float] = None
+    cash_jpy: Optional[float] = None
+    realized_pnl_usd: Optional[float] = None
+    realized_pnl_jpy: Optional[float] = None
+    net_deposit_usd: Optional[float] = None
+    net_deposit_jpy: Optional[float] = None
+    clear_net_deposit: bool = False
+
+
+class RecordTradeRequest(BaseModel):
+    tx_type: str = Field(..., description="BUY or SELL")
+    symbol: str = Field(..., min_length=1, max_length=16)
+    market: Optional[str] = None
+    name: str = Field(default="", max_length=80)
+    shares: float = Field(..., gt=0.0)
+    price: float = Field(..., ge=0.0)
+    fee: float = Field(default=0.0, ge=0.0)
+    adjust_cash: bool = True
+    note: str = Field(default="", max_length=200)
+    tx_date: Optional[str] = None
+
+
+class RecordCashflowRequest(BaseModel):
+    tx_type: str = Field(..., description="DEPOSIT, WITHDRAW, or DIVIDEND")
+    currency: str = Field(default="USD", description="USD or JPY")
+    amount: float = Field(..., gt=0.0)
+    symbol: Optional[str] = None
+    note: str = Field(default="", max_length=200)
+    tx_date: Optional[str] = None
 
 
 def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> FastAPI:
@@ -105,11 +142,14 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
     async def index():
         return FileResponse(STATIC_DIR / "index.html")
 
-    def _build_dashboard_payload() -> Dict[str, Any]:
+    last_snapshot_ts = [0.0]
+
+    def _build_dashboard_payload(force_snapshot: bool = False) -> Dict[str, Any]:
         settings = db.get_settings()
         watchlist = db.list_watchlist(enabled_only=False)
         alerts = db.list_alerts(limit=15)
         news_pushed = db.list_news(limit=10, pushed_only=True)
+        acct = db.get_portfolio_account()
 
         # Live USD/JPY FX rate for unified multi-currency total assets & position weights
         try:
@@ -121,8 +161,14 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
 
         # Compute per-stock and currency-grouped portfolio P&L + 5D sparkline points + allocation %
         pnl_by_currency: Dict[str, Dict[str, float]] = {}
-        total_assets_usd = 0.0
+        stock_value_usd = 0.0
+        us_value_usd = 0.0
+        jp_value_usd = 0.0
         total_cost_usd = 0.0
+        unrealized_pnl_usd = 0.0
+        today_pnl_usd = 0.0
+        today_pnl_by_currency: Dict[str, float] = {"USD": 0.0, "JPY": 0.0}
+
         for w in watchlist:
             # Parse cached 5D sparkline and append live current price so the rightmost tip ticks live
             pts: list[float] = []
@@ -145,18 +191,35 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
             shares = w.get("shares")
             avg_cost = w.get("avg_cost")
             cur = w.get("currency") or ("JPY" if w["market"] == "JP" else "USD")
-            if shares and price is not None:
-                mkt_val = float(shares) * float(price)
+            if shares and float(shares) > 0 and price is not None:
+                sh_f = float(shares)
+                px_f = float(price)
+                mkt_val = sh_f * px_f
                 mkt_val_usd = (mkt_val / usdjpy) if cur == "JPY" else mkt_val
                 w["market_value"] = round(mkt_val, 2)
                 w["market_value_usd"] = round(mkt_val_usd, 2)
-                total_assets_usd += mkt_val_usd
+                stock_value_usd += mkt_val_usd
+                if cur == "JPY":
+                    jp_value_usd += mkt_val_usd
+                else:
+                    us_value_usd += mkt_val_usd
+
+                prev_c = w.get("previous_close")
+                if prev_c is not None:
+                    day_delta = (px_f - float(prev_c)) * sh_f
+                    w["today_pnl"] = round(day_delta, 2)
+                    today_pnl_by_currency[cur] = round(today_pnl_by_currency.get(cur, 0.0) + day_delta, 2)
+                    today_pnl_usd += (day_delta / usdjpy) if cur == "JPY" else day_delta
+                else:
+                    w["today_pnl"] = None
 
                 if avg_cost:
-                    cost_val = float(shares) * float(avg_cost)
+                    cost_val = sh_f * float(avg_cost)
                     cost_val_usd = (cost_val / usdjpy) if cur == "JPY" else cost_val
                     total_cost_usd += cost_val_usd
                     pnl_val = mkt_val - cost_val
+                    pnl_val_usd = (pnl_val / usdjpy) if cur == "JPY" else pnl_val
+                    unrealized_pnl_usd += pnl_val_usd
                     pnl_pct = (pnl_val / cost_val) * 100.0 if cost_val else 0.0
                     w["cost_value"] = round(cost_val, 2)
                     w["unrealized_pnl"] = round(pnl_val, 2)
@@ -175,8 +238,15 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
                 w["cost_value"] = None
                 w["unrealized_pnl"] = None
                 w["unrealized_pnl_pct"] = None
+                w["today_pnl"] = None
 
-        # Assign unified portfolio allocation % to each holding
+        # Multi-currency cash + total assets (Securities + Cash) like a real brokerage account
+        cash_usd = float(acct.get("cash_usd") or 0.0)
+        cash_jpy = float(acct.get("cash_jpy") or 0.0)
+        total_cash_usd = cash_usd + (cash_jpy / usdjpy)
+        total_assets_usd = stock_value_usd + total_cash_usd
+
+        # Assign unified portfolio allocation % to each holding (denominator = Total Assets incl. cash)
         for w in watchlist:
             mv_usd = w.get("market_value_usd")
             if mv_usd is not None and total_assets_usd > 0:
@@ -187,13 +257,63 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
         for bucket in pnl_by_currency.values():
             bucket["pnl_pct"] = round((bucket["pnl"] / bucket["cost"]) * 100.0, 2) if bucket["cost"] else 0.0
 
-        total_pnl_usd = total_assets_usd - total_cost_usd
-        total_pnl_pct = (total_pnl_usd / total_cost_usd) * 100.0 if total_cost_usd > 0 else 0.0
+        realized_pnl_usd = float(acct.get("realized_pnl_usd") or 0.0)
+        realized_pnl_jpy = float(acct.get("realized_pnl_jpy") or 0.0)
+        realized_pnl_total_usd = realized_pnl_usd + (realized_pnl_jpy / usdjpy)
+
+        net_dep_usd = acct.get("net_deposit_usd")
+        net_dep_jpy = acct.get("net_deposit_jpy")
+        has_explicit_deposit = (net_dep_usd is not None) or (net_dep_jpy is not None)
+        if has_explicit_deposit:
+            net_invested_usd = float(net_dep_usd or 0.0) + (float(net_dep_jpy or 0.0) / usdjpy)
+            total_pnl_usd = total_assets_usd - net_invested_usd
+        else:
+            total_pnl_usd = unrealized_pnl_usd + realized_pnl_total_usd
+            net_invested_usd = max(0.0, total_assets_usd - total_pnl_usd)
+
+        total_pnl_pct = (total_pnl_usd / net_invested_usd) * 100.0 if net_invested_usd > 0 else 0.0
+        prev_assets_usd = total_assets_usd - today_pnl_usd
+        today_pnl_pct = (today_pnl_usd / prev_assets_usd) * 100.0 if prev_assets_usd > 0 else 0.0
+
+        cash_weight_pct = round((total_cash_usd / total_assets_usd) * 100.0, 2) if total_assets_usd > 0 else 0.0
+        us_weight_pct = round((us_value_usd / total_assets_usd) * 100.0, 2) if total_assets_usd > 0 else 0.0
+        jp_weight_pct = round((jp_value_usd / total_assets_usd) * 100.0, 2) if total_assets_usd > 0 else 0.0
+        stock_weight_pct = round((stock_value_usd / total_assets_usd) * 100.0, 2) if total_assets_usd > 0 else 0.0
+
+        # Persist daily equity snapshot (throttled to <=1 write/60s during live SSE)
+        now_mono = time.monotonic()
+        if total_assets_usd > 0 and (force_snapshot or (now_mono - last_snapshot_ts[0]) >= 60.0):
+            try:
+                snap_date = datetime.now(JP_TZ).strftime("%Y-%m-%d")
+                db.upsert_equity_snapshot(
+                    snapshot_date=snap_date,
+                    total_assets_usd=total_assets_usd,
+                    stock_value_usd=stock_value_usd,
+                    cash_value_usd=total_cash_usd,
+                    total_pnl_usd=total_pnl_usd,
+                    total_pnl_pct=total_pnl_pct,
+                    usdjpy_rate=usdjpy,
+                )
+                last_snapshot_ts[0] = now_mono
+            except Exception:
+                pass
 
         return {
             "watchlist": watchlist,
             "markets": get_all_market_statuses(),
             "scheduler": scheduler.status(),
+            "account": {
+                "cash_usd": round(cash_usd, 2),
+                "cash_jpy": round(cash_jpy, 0),
+                "total_cash_usd": round(total_cash_usd, 2),
+                "realized_pnl_usd": round(realized_pnl_usd, 2),
+                "realized_pnl_jpy": round(realized_pnl_jpy, 0),
+                "realized_pnl_total_usd": round(realized_pnl_total_usd, 2),
+                "net_deposit_usd": net_dep_usd,
+                "net_deposit_jpy": net_dep_jpy,
+                "has_explicit_deposit": has_explicit_deposit,
+                "net_invested_usd": round(net_invested_usd, 2),
+            },
             "summary": {
                 "total_stocks": len(watchlist),
                 "us_count": sum(1 for w in watchlist if w["market"] == "US"),
@@ -205,12 +325,27 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
                 "recent_alerts_count": len(alerts),
                 "recent_pushed_news_count": len(news_pushed),
                 "portfolio_by_currency": pnl_by_currency,
+                "today_pnl_by_currency": today_pnl_by_currency,
                 "usdjpy_rate": usdjpy,
+                "stock_value_usd": round(stock_value_usd, 2),
+                "us_value_usd": round(us_value_usd, 2),
+                "jp_value_usd": round(jp_value_usd, 2),
+                "total_cash_usd": round(total_cash_usd, 2),
                 "total_assets_usd": round(total_assets_usd, 2),
                 "total_assets_jpy": round(total_assets_usd * usdjpy, 0),
                 "total_cost_usd": round(total_cost_usd, 2),
+                "net_invested_usd": round(net_invested_usd, 2),
+                "unrealized_pnl_usd": round(unrealized_pnl_usd, 2),
+                "realized_pnl_usd": round(realized_pnl_total_usd, 2),
                 "total_pnl_usd": round(total_pnl_usd, 2),
                 "total_pnl_pct": round(total_pnl_pct, 2),
+                "today_pnl_usd": round(today_pnl_usd, 2),
+                "today_pnl_pct": round(today_pnl_pct, 2),
+                "stock_weight_pct": stock_weight_pct,
+                "us_weight_pct": us_weight_pct,
+                "jp_weight_pct": jp_weight_pct,
+                "cash_weight_pct": cash_weight_pct,
+                "cloud_sync": get_cloud_sync_status(db),
             },
         }
 
@@ -259,14 +394,19 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
 
     @app.post("/api/watchlist")
     async def add_stock(req: AddStockRequest):
+        shares = req.shares
+        avg_cost = req.avg_cost
+        if shares is not None and shares <= 0:
+            shares = None
+            avg_cost = None
         stock = db.add_stock(
             symbol=req.symbol,
             market=req.market,
             name=req.name,
             keywords=req.keywords,
             threshold_pct=req.threshold_pct,
-            shares=req.shares,
-            avg_cost=req.avg_cost,
+            shares=shares,
+            avg_cost=avg_cost,
         )
         # Try fetching an immediate initial quote + 5D sparkline (non-fatal if offline)
         try:
@@ -281,7 +421,8 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
                 db.upsert_sparkline(stock["symbol"], sp[stock["symbol"]])
         except Exception:
             pass
-        return {"ok": True, "stock": stock}
+        cloud_sync = await sync_to_github_cloud(db, sync_secrets=False)
+        return {"ok": True, "stock": stock, "cloud_sync": cloud_sync}
 
     @app.patch("/api/watchlist/{symbol}")
     async def update_stock(symbol: str, req: UpdateStockRequest):
@@ -296,7 +437,7 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
             updates["threshold_pct"] = None
         elif req.threshold_pct is not None:
             updates["threshold_pct"] = req.threshold_pct
-        if req.clear_position:
+        if req.clear_position or (req.shares is not None and req.shares <= 0):
             updates["shares"] = None
             updates["avg_cost"] = None
         else:
@@ -308,14 +449,16 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
         updated = db.update_stock(symbol, updates)
         if not updated:
             raise HTTPException(status_code=404, detail=f"未找到股票 {symbol}")
-        return {"ok": True, "stock": updated}
+        cloud_sync = await sync_to_github_cloud(db, sync_secrets=False)
+        return {"ok": True, "stock": updated, "cloud_sync": cloud_sync}
 
     @app.delete("/api/watchlist/{symbol}")
     async def remove_stock(symbol: str):
         deleted = db.remove_stock(symbol)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"未找到股票 {symbol}")
-        return {"ok": True, "symbol": symbol.upper()}
+        cloud_sync = await sync_to_github_cloud(db, sync_secrets=False)
+        return {"ok": True, "symbol": symbol.upper(), "cloud_sync": cloud_sync}
 
     @app.post("/api/watchlist/{symbol}/analyze")
     async def analyze_stock_now(symbol: str, push_telegram: bool = Query(default=False)):
@@ -407,7 +550,112 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
     async def put_settings(req: UpdateSettingsRequest):
         payload = {k: v for k, v in req.model_dump().items() if v is not None}
         updated = db.update_settings(payload)
-        return {"ok": True, "settings": updated.to_dict()}
+        cloud_sync = await sync_to_github_cloud(db, sync_secrets=True)
+        return {"ok": True, "settings": updated.to_dict(), "cloud_sync": cloud_sync}
+
+    @app.post("/api/cloud/sync")
+    async def trigger_cloud_sync():
+        return await sync_to_github_cloud(db, sync_secrets=True)
+
+    # ---------------- Brokerage Asset Center & Paper-Trading Ledger ----------------
+    @app.get("/api/portfolio/overview")
+    async def get_portfolio_overview(limit: int = Query(default=100, ge=1, le=300)):
+        dash = _build_dashboard_payload(force_snapshot=True)
+        return {
+            "account": dash["account"],
+            "summary": dash["summary"],
+            "watchlist": dash["watchlist"],
+            "transactions": db.list_transactions(limit=limit),
+            "equity_snapshots": db.list_equity_snapshots(limit=90),
+        }
+
+    @app.put("/api/portfolio/account")
+    async def put_portfolio_account(req: UpdateAccountRequest):
+        updates: Dict[str, Any] = {}
+        if req.cash_usd is not None:
+            updates["cash_usd"] = round(req.cash_usd, 2)
+        if req.cash_jpy is not None:
+            updates["cash_jpy"] = round(req.cash_jpy, 0)
+        if req.realized_pnl_usd is not None:
+            updates["realized_pnl_usd"] = round(req.realized_pnl_usd, 2)
+        if req.realized_pnl_jpy is not None:
+            updates["realized_pnl_jpy"] = round(req.realized_pnl_jpy, 0)
+        if req.clear_net_deposit:
+            updates["net_deposit_usd"] = None
+            updates["net_deposit_jpy"] = None
+        else:
+            if req.net_deposit_usd is not None:
+                updates["net_deposit_usd"] = round(req.net_deposit_usd, 2)
+            if req.net_deposit_jpy is not None:
+                updates["net_deposit_jpy"] = round(req.net_deposit_jpy, 0)
+
+        acct = db.update_portfolio_account(updates)
+        _build_dashboard_payload(force_snapshot=True)
+        cloud_sync = await sync_to_github_cloud(db, sync_secrets=False)
+        return {"ok": True, "account": acct, "cloud_sync": cloud_sync}
+
+    @app.post("/api/portfolio/trade")
+    async def post_portfolio_trade(req: RecordTradeRequest):
+        try:
+            res = db.record_trade(
+                tx_type=req.tx_type,
+                symbol=req.symbol,
+                shares=req.shares,
+                price=req.price,
+                fee=req.fee,
+                market=req.market,
+                name=req.name,
+                adjust_cash=req.adjust_cash,
+                note=req.note,
+                tx_date=req.tx_date,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        # Fetch quote/sparkline if newly added stock via BUY
+        stock = res.get("stock")
+        if stock and req.tx_type.upper() == "BUY":
+            try:
+                settings = db.get_settings()
+                quotes = await fetch_all_quotes(
+                    [stock], include_extended_hours=settings.include_extended_hours
+                )
+                if stock["symbol"] in quotes:
+                    db.upsert_quote(quotes[stock["symbol"]])
+                sp = await fetch_all_sparklines([stock])
+                if stock["symbol"] in sp:
+                    db.upsert_sparkline(stock["symbol"], sp[stock["symbol"]])
+            except Exception:
+                pass
+
+        _build_dashboard_payload(force_snapshot=True)
+        cloud_sync = await sync_to_github_cloud(db, sync_secrets=False)
+        return {"ok": True, **res, "cloud_sync": cloud_sync}
+
+    @app.post("/api/portfolio/cashflow")
+    async def post_portfolio_cashflow(req: RecordCashflowRequest):
+        try:
+            res = db.record_cashflow(
+                tx_type=req.tx_type,
+                currency=req.currency,
+                amount=req.amount,
+                symbol=req.symbol,
+                note=req.note,
+                tx_date=req.tx_date,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        _build_dashboard_payload(force_snapshot=True)
+        cloud_sync = await sync_to_github_cloud(db, sync_secrets=False)
+        return {"ok": True, **res, "cloud_sync": cloud_sync}
+
+    @app.delete("/api/portfolio/transactions/{tx_id}")
+    async def remove_transaction(tx_id: int):
+        ok = db.delete_transaction(tx_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="未找到该笔流水记录")
+        return {"ok": True, "id": tx_id}
 
     @app.post("/api/notify/test")
     async def send_test_notification():

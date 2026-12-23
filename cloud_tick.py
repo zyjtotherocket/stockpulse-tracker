@@ -29,6 +29,7 @@ SECRET_KEYS = {
     "wecom_webhook_url",
     "pushplus_token",
     "llm_api_key",
+    "github_sync_token",
 }
 
 
@@ -56,21 +57,34 @@ def sync_portfolio_to_db(db: Database, config: Dict[str, Any]) -> int:
     if clean_settings:
         db.update_settings(clean_settings)
 
+    acct_cfg = config.get("account")
+    if isinstance(acct_cfg, dict):
+        db.update_portfolio_account(acct_cfg)
+
     desired = config.get("watchlist") or []
     desired_symbols = set()
 
     for item in desired:
+        shares = item.get("shares")
+        avg_cost = item.get("avg_cost")
+        if shares is not None and float(shares) <= 0:
+            shares = None
+            avg_cost = None
         stock = db.add_stock(
             symbol=item["symbol"],
             market=item.get("market"),
             name=item.get("name", ""),
             keywords=item.get("keywords", ""),
             threshold_pct=item.get("threshold_pct"),
-            shares=item.get("shares"),
-            avg_cost=item.get("avg_cost"),
+            shares=shares,
+            avg_cost=avg_cost,
         )
         enabled = 1 if item.get("enabled", True) else 0
-        db.update_stock(stock["symbol"], {"enabled": enabled})
+        # Explicitly overwrite shares/avg_cost so clearing a position in Dashboard clears it in cloud DB too
+        db.update_stock(
+            stock["symbol"],
+            {"enabled": enabled, "shares": shares, "avg_cost": avg_cost},
+        )
         desired_symbols.add(stock["symbol"])
 
     # Remove stocks no longer listed in portfolio config

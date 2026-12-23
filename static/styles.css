@@ -751,6 +751,112 @@ code {
   margin-top: 14px;
 }
 
+/* Brokerage Asset Allocation Bar & Portfolio Center */
+.link-btn {
+  background: none;
+  border: none;
+  color: #60a5fa;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+.link-btn:hover { text-decoration: underline; }
+
+.alloc-strip {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  margin-bottom: 16px;
+}
+.alloc-bar {
+  height: 8px;
+  background: var(--surface-2);
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+}
+.alloc-seg {
+  height: 100%;
+  transition: width 0.4s ease;
+}
+.alloc-us { background: linear-gradient(90deg, #3b82f6, #60a5fa); }
+.alloc-jp { background: linear-gradient(90deg, #8b5cf6, #a78bfa); }
+.alloc-cash { background: linear-gradient(90deg, #10b981, #34d399); }
+.alloc-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 4px;
+}
+.dot-us { background: #60a5fa; }
+.dot-jp { background: #a78bfa; }
+.dot-cash { background: #34d399; }
+
+.pf-accounts-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+@media (max-width: 960px) {
+  .pf-accounts-grid { grid-template-columns: 1fr; }
+}
+.pf-acct-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pf-acct-card h4 {
+  margin: 0;
+  font-size: 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.pf-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.pf-kv {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-variant-numeric: tabular-nums;
+}
+.pf-kv span { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+.pf-kv strong { font-size: 14px; }
+
+.pf-chart-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+.pf-curve-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
 /* Toast */
 .toast {
   position: fixed;

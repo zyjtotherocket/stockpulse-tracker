@@ -301,30 +301,39 @@ def _summarize_user_portfolio(db: Database) -> Tuple[Set[str], str]:
     except ValueError:
         usdjpy = 155.0
 
+    acct = db.get_portfolio_account()
+    cash_usd = float(acct.get("cash_usd") or 0.0)
+    cash_jpy = float(acct.get("cash_jpy") or 0.0)
+    total_cash_usd = cash_usd + (cash_jpy / usdjpy)
+
     holdings = []
-    tot_usd = 0.0
+    stock_usd = 0.0
     for w in wl:
         sh = w.get("shares")
         px = w.get("price")
-        if sh and px is not None:
+        if sh and float(sh) > 0 and px is not None:
             mv = float(sh) * float(px)
             cur = w.get("currency") or ("JPY" if w["market"] == "JP" else "USD")
             mv_usd = (mv / usdjpy) if cur == "JPY" else mv
-            tot_usd += mv_usd
+            stock_usd += mv_usd
             pnl_pct = None
             if w.get("avg_cost"):
                 pnl_pct = round(((float(px) - float(w["avg_cost"])) / float(w["avg_cost"])) * 100.0, 1)
             holdings.append((w["symbol"], w["market"], w.get("name", ""), mv_usd, pnl_pct))
 
-    if not holdings or tot_usd <= 0:
+    tot_usd = stock_usd + total_cash_usd
+    if not holdings and tot_usd <= 0:
         return excluded, f"当前观察列表（需排除不重复推荐）：{', '.join(sorted(excluded)) or '无'}"
 
     holdings.sort(key=lambda x: x[3], reverse=True)
-    lines = [f"当前持仓总资产约 ${tot_usd:,.0f}（需排除以下已有标的，寻找全新机会）："]
+    cash_wt = (total_cash_usd / tot_usd * 100.0) if tot_usd > 0 else 0.0
+    lines = [
+        f"当前总资产约 ${tot_usd:,.0f}（其中证券市值 ${stock_usd:,.0f}，可用现金 ${total_cash_usd:,.0f} / 占比 {cash_wt:.1f}%，含 USD ${cash_usd:,.0f} + JPY ¥{cash_jpy:,.0f}；需排除以下已有标的，寻找全新机会）："
+    ]
     for sym, mkt, name, mv_usd, pnl_pct in holdings:
-        wt = (mv_usd / tot_usd) * 100.0
+        wt = (mv_usd / tot_usd) * 100.0 if tot_usd > 0 else 0.0
         pnl_s = f"，浮盈亏 {pnl_pct:+.1f}%" if pnl_pct is not None else ""
-        lines.append(f"- {sym} ({mkt}, {name}): 占比 {wt:.1f}% (${mv_usd:,.0f}{pnl_s})")
+        lines.append(f"- {sym} ({mkt}, {name}): 占总资产 {wt:.1f}% (${mv_usd:,.0f}{pnl_s})")
     return excluded, "\n".join(lines)
 
 

@@ -17,6 +17,34 @@ DB_PATH = DATA_DIR / "stock_tracker.db"
 load_dotenv(BASE_DIR / ".env")
 
 
+def _sanitize_httpx_proxies() -> None:
+    """Guard httpx against unsupported Windows Registry proxy schemes (e.g. socks4://)."""
+    try:
+        import httpx._client as _hc
+        import httpx._utils as _hu
+
+        if getattr(_hu, "_sp_proxy_patched", False):
+            return
+        _orig_get_env_proxies = _hu.get_environment_proxies
+
+        def _safe_get_env_proxies() -> Dict[str, Any]:
+            raw = _orig_get_env_proxies()
+            return {
+                k: v
+                for k, v in raw.items()
+                if not (isinstance(v, str) and v.lower().startswith(("socks4://", "socks4a://", "socks://")))
+            }
+
+        _hu.get_environment_proxies = _safe_get_env_proxies
+        _hc.get_environment_proxies = _safe_get_env_proxies
+        _hu._sp_proxy_patched = True
+    except Exception:
+        pass
+
+
+_sanitize_httpx_proxies()
+
+
 def _env_bool(key: str, default: bool) -> bool:
     val = os.getenv(key)
     if val is None:
@@ -72,6 +100,9 @@ class AppSettings:
     opportunity_report_enabled: bool = True
     opportunity_report_hour_jst: int = 20
 
+    github_sync_repo: str = "zyjtotherocket/stockpulse-tracker"
+    github_sync_token: str = ""
+
     @classmethod
     def from_env(cls) -> "AppSettings":
         return cls(
@@ -100,6 +131,8 @@ class AppSettings:
             llm_base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip().rstrip("/"),
             opportunity_report_enabled=_env_bool("OPPORTUNITY_REPORT_ENABLED", True),
             opportunity_report_hour_jst=max(0, min(23, _env_int("OPPORTUNITY_REPORT_HOUR_JST", 20))),
+            github_sync_repo=os.getenv("GITHUB_SYNC_REPO", "zyjtotherocket/stockpulse-tracker").strip(),
+            github_sync_token=os.getenv("GITHUB_SYNC_TOKEN", "").strip(),
         )
 
     def to_dict(self) -> Dict[str, Any]:

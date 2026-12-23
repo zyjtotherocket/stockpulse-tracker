@@ -355,14 +355,16 @@ def _compute_position_context(
     except ValueError:
         usdjpy = 155.0
 
-    # Calculate total USD portfolio value across all holdings
-    total_usd = 0.0
+    # Calculate total USD portfolio assets (Securities + Multi-currency Cash)
+    acct = db.get_portfolio_account()
+    total_cash_usd = float(acct.get("cash_usd") or 0.0) + (float(acct.get("cash_jpy") or 0.0) / usdjpy)
+    total_usd = total_cash_usd
     for w in db.list_watchlist(enabled_only=False):
         sh = w.get("shares")
         p = w.get("price")
         if w["symbol"] == stock["symbol"]:
             p = price
-        if sh and p is not None:
+        if sh and float(sh) > 0 and p is not None:
             mv = float(sh) * float(p)
             w_cur = w.get("currency") or ("JPY" if w["market"] == "JP" else "USD")
             total_usd += (mv / usdjpy) if w_cur == "JPY" else mv
@@ -372,6 +374,7 @@ def _compute_position_context(
     mv = sh_f * px_f
     mv_usd = (mv / usdjpy) if cur == "JPY" else mv
     weight_pct = round((mv_usd / total_usd) * 100.0, 1) if total_usd > 0 else 0.0
+    cash_wt = round((total_cash_usd / total_usd) * 100.0, 1) if total_usd > 0 else 0.0
 
     pnl_text = ""
     pnl_pct = None
@@ -383,6 +386,7 @@ def _compute_position_context(
         pnl_text = f"成本 {sym_c}{cost_f:g}，当前浮盈亏 {pnl:+,.0f} ({pnl_pct:+.2f}%)"
 
     weight_tier = "核心重仓" if weight_pct >= 25 else ("中等仓位" if weight_pct >= 10 else "轻仓/卫星仓")
+    cash_note = f"，账户可用现金约 ${total_cash_usd:,.0f}（占总资产 {cash_wt:.1f}%）" if total_cash_usd > 0 else ""
     return {
         "has_position": True,
         "shares": sh_f,
@@ -391,7 +395,7 @@ def _compute_position_context(
         "weight_pct": weight_pct,
         "weight_tier": weight_tier,
         "market_value_usd": round(mv_usd, 2),
-        "summary": f"{sh_f:g} 股（占总资产 {weight_pct:.1f}%，属于{weight_tier}），{pnl_text}",
+        "summary": f"{sh_f:g} 股（占总资产 {weight_pct:.1f}%，属于{weight_tier}），{pnl_text}{cash_note}",
     }
 
 
