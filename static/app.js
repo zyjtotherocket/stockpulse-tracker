@@ -228,6 +228,31 @@ function renderHeader(data) {
     `;
   }
 
+  // Health Self-Check Pill
+  const h = summary.health || {};
+  const hPill = $("#pill-health");
+  if (hPill) {
+    const st = h.status || "unknown";
+    if (st === "healthy") {
+      hPill.textContent = "🛡️ 自检健康";
+      hPill.style.borderColor = "rgba(16, 185, 129, 0.5)";
+      hPill.style.color = "#6ee7b7";
+    } else if (st === "healed") {
+      hPill.textContent = `🛠️ 已自动修复 (${(h.healed || []).length})`;
+      hPill.style.borderColor = "rgba(59, 130, 246, 0.55)";
+      hPill.style.color = "#93c5fd";
+    } else if (st === "degraded") {
+      hPill.textContent = "⚠️ 自检异常(点此修复)";
+      hPill.style.borderColor = "rgba(239, 68, 68, 0.65)";
+      hPill.style.color = "#fca5a5";
+    } else {
+      hPill.textContent = "🛡️ 点击自检";
+      hPill.style.borderColor = "var(--border)";
+      hPill.style.color = "var(--muted)";
+    }
+    hPill.title = `${h.summary || "点击立即执行全链路自检与自动修复"}${h.checked_at ? `（上次自检：${fmtTime(h.checked_at)}）` : ""}`;
+  }
+
   // Cloud Sync live badge
   const cs = summary.cloud_sync || {};
   const csBadge = $("#cloud-sync-badge");
@@ -1477,6 +1502,17 @@ function initEvents() {
   $("#btn-test-push-quick").addEventListener("click", sendTestPush);
   $("#btn-cloud-sync-now")?.addEventListener("click", triggerCloudSyncNow);
   $("#btn-cloud-sync-top")?.addEventListener("click", triggerCloudSyncNow);
+  $("#pill-health")?.addEventListener("click", async () => {
+    const pill = $("#pill-health");
+    pill.textContent = "🛡️ 自检修复中...";
+    try {
+      const res = await api("/api/health/self-check?auto_heal=true", { method: "POST" });
+      showToast(`🛡️ ${res.summary}`, res.status === "degraded");
+      await loadDashboard();
+    } catch (err) {
+      showToast(`自检失败: ${err.message}`, true);
+    }
+  });
 
   // Brokerage Trade / Cashflow / Account Calibration Modals
   const closeTrade = () => $("#trade-modal").classList.add("hidden");

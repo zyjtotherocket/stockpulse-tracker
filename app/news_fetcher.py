@@ -207,15 +207,25 @@ async def _fetch_sec_edgar_filings(
     return items
 
 
+_YAHOO_SEARCH_BLOCKED_UNTIL: float = 0.0
+
+
 async def _fetch_yahoo_search_news(
     client: httpx.AsyncClient,
     symbol: str,
 ) -> List[Dict[str, Any]]:
+    global _YAHOO_SEARCH_BLOCKED_UNTIL
+    if time.monotonic() < _YAHOO_SEARCH_BLOCKED_UNTIL:
+        return []
     url = "https://query1.finance.yahoo.com/v1/finance/search"
     params = {"q": symbol, "newsCount": 12, "quotesCount": 0, "enableFuzzyQuery": "false"}
     items: List[Dict[str, Any]] = []
     try:
         resp = await client.get(url, params=params, headers=HEADERS, timeout=12.0)
+        if resp.status_code == 403:
+            _YAHOO_SEARCH_BLOCKED_UNTIL = time.monotonic() + 1800.0
+            logger.info("Yahoo search geo-blocked (403); circuit-breaking for 30m (using SEC EDGAR + Google News).")
+            return items
         if resp.status_code != 200:
             return items
         data = resp.json()

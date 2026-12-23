@@ -21,7 +21,24 @@ from app.fundamentals import (
     format_fundamentals_for_prompt,
 )
 from app.news_fetcher import HEADERS, _split_google_news_title, fetch_news_for_stock
-from app.price_fetcher import DEFAULT_HEADERS, parse_yahoo_chart_payload
+from app.price_fetcher import (
+    CNBC_QUOTE_URL,
+    DEFAULT_HEADERS,
+    _parse_num,
+    _to_cnbc_symbol,
+    parse_yahoo_chart_payload,
+)
+
+CNBC_MACRO_MAP = {
+    "^IXIC": ".IXIC",
+    "^GSPC": ".SPX",
+    "^SOX": ".SOX",
+    "^VIX": ".VIX",
+    "^TNX": "US10Y",
+    "^N225": ".N225",
+    "JPY=X": "JPY=",
+}
+CNBC_3M_CHART_URL = "https://ts-api.cnbc.com/harmony/app/charts/3M.json"
 
 logger = logging.getLogger("stock_tracker.analyzer")
 
@@ -131,6 +148,57 @@ async def _fetch_benchmark_one(
         return None
 
 
+async def _fetch_cnbc_benchmarks(
+    client: httpx.AsyncClient,
+    pairs: List[Tuple[str, str]],
+) -> Dict[str, Dict[str, Any]]:
+    if not pairs:
+        return {}
+    cnbc_to_orig: Dict[str, Tuple[str, str]] = {}
+    cnbc_syms: List[str] = []
+    for sym, label in pairs:
+        csym = CNBC_MACRO_MAP.get(sym, _to_cnbc_symbol(sym))
+        cnbc_to_orig[csym.upper()] = (sym, label)
+        cnbc_syms.append(csym)
+
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        resp = await client.get(
+            CNBC_QUOTE_URL,
+            params={
+                "symbols": "|".join(cnbc_syms),
+                "requestMethod": "itv",
+                "noform": "1",
+                "partnerId": "2",
+                "output": "json",
+            },
+            headers=DEFAULT_HEADERS,
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return out
+        raw = (resp.json().get("FormattedQuoteResult") or {}).get("FormattedQuote") or []
+        if isinstance(raw, dict):
+            raw = [raw]
+        for q in raw:
+            csym = str(q.get("symbol") or "").upper()
+            orig = cnbc_to_orig.get(csym)
+            if not orig:
+                continue
+            px = _parse_num(q.get("last"))
+            chg_pct = _parse_num(q.get("change_pct"))
+            if px is not None:
+                out[orig[0]] = {
+                    "symbol": orig[0],
+                    "label": orig[1],
+                    "price": round(px, 4),
+                    "change_pct": round(chg_pct or 0.0, 2),
+                }
+    except Exception:
+        pass
+    return out
+
+
 async def fetch_market_and_peer_context(
     client: httpx.AsyncClient,
     symbol: str,
@@ -139,6 +207,14 @@ async def fetch_market_and_peer_context(
     macro_pairs = JP_MACRO_BENCHMARKS if market.upper() == "JP" else US_MACRO_BENCHMARKS
     peer_pairs = PEER_MAP.get(symbol.upper(), [])
 
+    # Primary: single fast CNBC batch call for all macro indices & peers
+    cnbc_map = await _fetch_cnbc_benchmarks(client, macro_pairs + peer_pairs)
+    macros = [cnbc_map[s] for s, _ in macro_pairs if s in cnbc_map]
+    peers = [cnbc_map[s] for s, _ in peer_pairs if s in cnbc_map]
+    if macros:
+        return macros, peers
+
+    # Failover: Yahoo v8
     macro_tasks = [_fetch_benchmark_one(client, s, l) for s, l in macro_pairs]
     peer_tasks = [_fetch_benchmark_one(client, s, l) for s, l in peer_pairs]
     all_res = await asyncio.gather(*(macro_tasks + peer_tasks), return_exceptions=True)
@@ -155,38 +231,59 @@ async def fetch_technical_profile(
     current_price: Optional[float] = None,
     current_volume: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Fetch 3-month daily OHLCV bars and compute institutional technical indicators."""
+    """Fetch 3-month daily OHLCV bars (CNBC primary + Yahoo failover) and compute indicators."""
     profile: Dict[str, Any] = {}
+    bars: List[Tuple[float, float, float, int]] = []
+    meta: Dict[str, Any] = {}
     try:
-        resp = await client.get(
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
-            params={"interval": "1d", "range": "3mo", "includePrePost": "false"},
-            headers=DEFAULT_HEADERS,
-            timeout=8.0,
-        )
-        if resp.status_code != 200:
-            return profile
-        results = (resp.json().get("chart") or {}).get("result") or []
-        if not results:
-            return profile
+        # Primary: CNBC 3M daily bars
+        try:
+            csym = _to_cnbc_symbol(symbol)
+            r_cnbc = await client.get(
+                CNBC_3M_CHART_URL,
+                params={"symbol": csym},
+                headers=DEFAULT_HEADERS,
+                timeout=8.0,
+            )
+            if r_cnbc.status_code == 200:
+                p_bars = (r_cnbc.json().get("barData") or {}).get("priceBars") or []
+                for b in p_bars[-90:]:
+                    cf = _parse_num(b.get("close"))
+                    if cf is None:
+                        continue
+                    hf = _parse_num(b.get("high")) or cf
+                    lf = _parse_num(b.get("low")) or cf
+                    vf = int(_parse_num(b.get("volume")) or 0)
+                    bars.append((cf, hf, lf, vf))
+        except Exception:
+            bars = []
 
-        item = results[0]
-        meta = item.get("meta") or {}
-        q0 = ((item.get("indicators") or {}).get("quote") or [{}])[0]
-        raw_c = q0.get("close") or []
-        raw_h = q0.get("high") or []
-        raw_l = q0.get("low") or []
-        raw_v = q0.get("volume") or []
-
-        bars: List[Tuple[float, float, float, int]] = []
-        for c, h, l, v in zip(raw_c, raw_h, raw_l, raw_v):
-            if c is None:
-                continue
-            cf = float(c)
-            hf = float(h) if h is not None else cf
-            lf = float(l) if l is not None else cf
-            vf = int(v) if v is not None else 0
-            bars.append((cf, hf, lf, vf))
+        # Failover: Yahoo Finance v8 3mo daily bars
+        if len(bars) < 5:
+            resp = await client.get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
+                params={"interval": "1d", "range": "3mo", "includePrePost": "false"},
+                headers=DEFAULT_HEADERS,
+                timeout=8.0,
+            )
+            if resp.status_code == 200:
+                results = (resp.json().get("chart") or {}).get("result") or []
+                if results:
+                    item = results[0]
+                    meta = item.get("meta") or {}
+                    q0 = ((item.get("indicators") or {}).get("quote") or [{}])[0]
+                    raw_c = q0.get("close") or []
+                    raw_h = q0.get("high") or []
+                    raw_l = q0.get("low") or []
+                    raw_v = q0.get("volume") or []
+                    for c, h, l, v in zip(raw_c, raw_h, raw_l, raw_v):
+                        if c is None:
+                            continue
+                        cf = float(c)
+                        hf = float(h) if h is not None else cf
+                        lf = float(l) if l is not None else cf
+                        vf = int(v) if v is not None else 0
+                        bars.append((cf, hf, lf, vf))
 
         if len(bars) < 5:
             return profile

@@ -11,6 +11,7 @@ from app.alert_engine import commit_price_alert_state, compute_alert_level, eval
 from app.cloud_sync import build_portfolio_payload
 from app.config import AppSettings
 from app.database import Database
+from app.health_guard import run_self_check
 from app.main import create_app
 from app.market_hours import get_market_status, infer_market, normalize_symbol
 from app.news_filter import assign_push_tier, is_similar_title, score_with_rules
@@ -519,3 +520,31 @@ def test_brokerage_cash_trade_and_total_assets_continuity(tmp_path: Path):
         ov = client.get("/api/portfolio/overview").json()
         assert len(ov["transactions"]) == 3
         assert len(ov["equity_snapshots"]) >= 1
+
+
+def test_health_guard_auto_heals_zero_share_ghosts(tmp_path: Path):
+    import asyncio
+
+    db = Database(tmp_path / "health.db")
+    for row in db.list_watchlist(enabled_only=False):
+        db.remove_stock(row["symbol"])
+    db.add_stock(symbol="TEST", market="US", name="Test Corp", shares=0.0, avg_cost=0.0)
+    db.upsert_quote(
+        {
+            "symbol": "TEST",
+            "price": 100.0,
+            "previous_close": 99.0,
+            "change": 1.0,
+            "change_pct": 1.01,
+            "currency": "USD",
+        }
+    )
+    db.upsert_sparkline("TEST", [95.0, 96.0, 97.0, 98.0, 99.0, 100.0])
+    db.set_meta("usdjpy_rate", "160.0")
+
+    report = asyncio.run(run_self_check(db, auto_heal=True, notify_on_persistent_error=False))
+    assert report["status"] == "healed"
+    assert any("0 股残留" in h for h in report["healed"])
+    wl = db.list_watchlist(enabled_only=False)
+    assert wl[0]["shares"] is None
+    assert wl[0]["avg_cost"] is None

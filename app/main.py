@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from app.cloud_sync import get_cloud_sync_status, sync_to_github_cloud
 from app.database import Database
+from app.health_guard import get_cached_health_report, run_self_check
 from app.market_hours import JP_TZ, get_all_market_statuses
 from app.notifier import detect_telegram_chat_id, dispatch_notification, format_price_alert_html
 from app.price_analyzer import generate_rapid_price_analysis
@@ -347,6 +348,7 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
                 "jp_weight_pct": jp_weight_pct,
                 "cash_weight_pct": cash_weight_pct,
                 "cloud_sync": get_cloud_sync_status(db),
+                "health": get_cached_health_report(db),
             },
         }
 
@@ -583,6 +585,14 @@ def create_app(db_path: Optional[Path] = None, start_scheduler: bool = True) -> 
     @app.post("/api/cloud/sync")
     async def trigger_cloud_sync():
         return await sync_to_github_cloud(db, sync_secrets=True)
+
+    @app.get("/api/health/self-check")
+    async def get_health_status():
+        return get_cached_health_report(db)
+
+    @app.post("/api/health/self-check")
+    async def trigger_health_self_check(auto_heal: bool = Query(default=True)):
+        return await run_self_check(db, auto_heal=auto_heal, notify_on_persistent_error=False)
 
     # ---------------- Brokerage Asset Center & Paper-Trading Ledger ----------------
     @app.get("/api/portfolio/overview")

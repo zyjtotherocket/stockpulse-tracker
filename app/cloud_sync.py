@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 from typing import Any, Dict
@@ -191,10 +192,14 @@ async def sync_to_github_cloud(
 
         now_iso = utc_now_iso()
         active_cnt = sum(1 for w in payload["watchlist"] if w.get("shares"))
+        payload_hash = hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
         detail = f"已同步 {len(payload['watchlist'])} 只监控股（{active_cnt} 只持仓）至云端推送器"
         db.set_meta("cloud_sync_at", now_iso)
         db.set_meta("cloud_sync_status", "ok")
         db.set_meta("cloud_sync_detail", detail)
+        db.set_meta("cloud_sync_hash", payload_hash)
         logger.info("Synced portfolio to GitHub Actions Secrets (%s): %s", repo, detail)
         return {"ok": True, "configured": True, "synced_at": now_iso, "detail": detail}
     except Exception as exc:

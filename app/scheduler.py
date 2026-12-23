@@ -12,6 +12,7 @@ import httpx
 
 from app.alert_engine import commit_price_alert_state, evaluate_price_alert
 from app.database import Database
+from app.health_guard import run_self_check
 from app.market_hours import JP_TZ, get_market_status
 from app.news_fetcher import fetch_news_for_stock
 from app.news_filter import assign_push_tier, evaluate_news_item, is_similar_title, score_with_rules
@@ -36,6 +37,7 @@ class MonitorScheduler:
         self._price_task: Optional[asyncio.Task] = None
         self._news_task: Optional[asyncio.Task] = None
         self._opp_task: Optional[asyncio.Task] = None
+        self._health_task: Optional[asyncio.Task] = None
         self._live_task: Optional[asyncio.Task] = None
         self._live_subscribers: Set[asyncio.Queue] = set()
         self._in_flight_alerts: Set[str] = set()
@@ -61,11 +63,12 @@ class MonitorScheduler:
         self._price_task = asyncio.create_task(self._price_loop(), name="price-monitor")
         self._news_task = asyncio.create_task(self._news_loop(), name="news-monitor")
         self._opp_task = asyncio.create_task(self._opportunity_loop(), name="opportunity-daily")
+        self._health_task = asyncio.create_task(self._health_loop(), name="health-self-check")
         logger.info("Background monitor scheduler started.")
 
     async def stop(self) -> None:
         self._stop_event.set()
-        for task in (self._price_task, self._news_task, self._opp_task, self._live_task):
+        for task in (self._price_task, self._news_task, self._opp_task, self._health_task, self._live_task):
             if task and not task.done():
                 task.cancel()
                 try:
@@ -568,3 +571,27 @@ class MonitorScheduler:
             self.db.set_meta("last_digest_sent_at", now.isoformat())
             return len(pending)
         return 0
+
+    async def _health_loop(self) -> None:
+        """Periodic self-check and active auto-healing watchdog (15s after boot, then every 15 min)."""
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=15.0)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+        while not self._stop_event.is_set():
+            try:
+                report = await run_self_check(
+                    self.db,
+                    auto_heal=True,
+                    notify_on_persistent_error=True,
+                )
+                if report.get("healed"):
+                    self._broadcast_live_tick()
+            except Exception as exc:
+                logger.exception("Health self-check loop error: %s", exc)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=900.0)
+            except asyncio.TimeoutError:
+                pass

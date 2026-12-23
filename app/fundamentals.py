@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from app.news_fetcher import HEADERS, _clean_entity_name, _split_google_news_title
-from app.price_fetcher import DEFAULT_HEADERS
+from app.price_fetcher import CNBC_QUOTE_URL, DEFAULT_HEADERS, _to_cnbc_symbol
 
 logger = logging.getLogger("stock_tracker.fundamentals")
 
@@ -22,6 +22,7 @@ _CRUMB_LOCK = asyncio.Lock()
 _CACHED_CRUMB: str = ""
 _CACHED_COOKIES: Dict[str, str] = {}
 _CRUMB_AT: float = 0.0
+_CRUMB_BLOCKED_UNTIL: float = 0.0
 
 SUMMARY_MODULES = (
     "assetProfile,financialData,defaultKeyStatistics,"
@@ -30,13 +31,18 @@ SUMMARY_MODULES = (
 
 
 async def _ensure_yahoo_crumb(client: httpx.AsyncClient) -> Tuple[str, Dict[str, str]]:
-    global _CACHED_CRUMB, _CACHED_COOKIES, _CRUMB_AT
+    global _CACHED_CRUMB, _CACHED_COOKIES, _CRUMB_AT, _CRUMB_BLOCKED_UNTIL
     now = time.monotonic()
+    if now < _CRUMB_BLOCKED_UNTIL:
+        return "", {}
     if _CACHED_CRUMB and (now - _CRUMB_AT) < 1500.0:
         return _CACHED_CRUMB, _CACHED_COOKIES
 
     async with _CRUMB_LOCK:
-        if _CACHED_CRUMB and (time.monotonic() - _CRUMB_AT) < 1500.0:
+        now2 = time.monotonic()
+        if now2 < _CRUMB_BLOCKED_UNTIL:
+            return "", {}
+        if _CACHED_CRUMB and (now2 - _CRUMB_AT) < 1500.0:
             return _CACHED_CRUMB, _CACHED_COOKIES
         try:
             async with httpx.AsyncClient(follow_redirects=True) as auth_client:
@@ -46,6 +52,9 @@ async def _ensure_yahoo_crumb(client: httpx.AsyncClient) -> Tuple[str, Dict[str,
                     headers=DEFAULT_HEADERS,
                     timeout=8.0,
                 )
+                if cr.status_code == 403:
+                    _CRUMB_BLOCKED_UNTIL = time.monotonic() + 1800.0
+                    return "", {}
                 if cr.status_code == 200 and cr.text.strip():
                     _CACHED_CRUMB = cr.text.strip()
                     _CACHED_COOKIES = dict(auth_client.cookies)
@@ -70,6 +79,43 @@ def _raw_val(node: Any) -> Optional[float]:
     return None
 
 
+async def _fetch_cnbc_fundamentals_fallback(
+    client: httpx.AsyncClient,
+    symbol: str,
+) -> Dict[str, Any]:
+    """Lightweight CNBC valuation snapshot when Yahoo quoteSummary is geo-blocked."""
+    try:
+        csym = _to_cnbc_symbol(symbol)
+        resp = await client.get(
+            CNBC_QUOTE_URL,
+            params={
+                "symbols": csym,
+                "requestMethod": "itv",
+                "noform": "1",
+                "partnerId": "2",
+                "fund": "1",
+                "output": "json",
+            },
+            headers=DEFAULT_HEADERS,
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return {}
+        qs = (resp.json().get("FormattedQuoteResult") or {}).get("FormattedQuote") or []
+        if isinstance(qs, dict):
+            qs = [qs]
+        if not qs:
+            return {}
+        q = qs[0]
+        return {
+            "market_cap": q.get("mktcapView") or None,
+            "trailing_pe": q.get("pe") or None,
+            "dividend_yield": q.get("dividendyield") or None,
+        }
+    except Exception:
+        return {}
+
+
 async def fetch_company_fundamentals(
     client: httpx.AsyncClient,
     symbol: str,
@@ -77,7 +123,7 @@ async def fetch_company_fundamentals(
     """Fetch real company business profile, financials, earnings beats, forward estimates & valuation."""
     crumb, cookies = await _ensure_yahoo_crumb(client)
     if not crumb:
-        return {}
+        return await _fetch_cnbc_fundamentals_fallback(client, symbol)
 
     try:
         resp = await client.get(
