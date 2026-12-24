@@ -18,7 +18,7 @@ load_dotenv(BASE_DIR / ".env")
 
 
 def _sanitize_httpx_proxies() -> None:
-    """Guard httpx against unsupported Windows Registry proxy schemes (e.g. socks4://)."""
+    """Rewrite unsupported Windows Registry socks4:// proxy URLs to http:// so VPN works cleanly."""
     try:
         import httpx._client as _hc
         import httpx._utils as _hu
@@ -29,11 +29,18 @@ def _sanitize_httpx_proxies() -> None:
 
         def _safe_get_env_proxies() -> Dict[str, Any]:
             raw = _orig_get_env_proxies()
-            return {
-                k: v
-                for k, v in raw.items()
-                if not (isinstance(v, str) and v.lower().startswith(("socks4://", "socks4a://", "socks://")))
-            }
+            cleaned: Dict[str, Any] = {}
+            for k, v in raw.items():
+                if isinstance(v, str):
+                    low = v.lower()
+                    if low.startswith(("socks4://", "socks4a://", "socks://")):
+                        # Local Windows VPN proxies (e.g. 127.0.0.1:1080) generally accept HTTP CONNECT on the same port
+                        host_port = v.split("://", 1)[1]
+                        if k.startswith("all") or k.startswith("http"):
+                            cleaned[k] = f"http://{host_port}"
+                        continue
+                cleaned[k] = v
+            return cleaned
 
         _hu.get_environment_proxies = _safe_get_env_proxies
         _hc.get_environment_proxies = _safe_get_env_proxies

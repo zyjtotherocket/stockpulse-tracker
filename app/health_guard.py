@@ -15,6 +15,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+import httpx
+
 from app.cloud_sync import build_portfolio_payload, get_cloud_sync_status, sync_to_github_cloud
 from app.database import Database, utc_now_iso
 from app.market_hours import get_market_status
@@ -175,6 +177,32 @@ async def run_self_check(
         "status": get_cloud_sync_status(db)["status"],
     }
 
+    # -------- Check 5: Telegram push channel live reachability --------
+    tg_ok = True
+    tg_detail = "未配置"
+    if settings.telegram_bot_token and settings.telegram_chat_id:
+        try:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=8.0) as tg_client:
+                tg_resp = await tg_client.get(
+                    f"https://api.telegram.org/bot{settings.telegram_bot_token}/getMe"
+                )
+                if tg_resp.status_code == 200 and tg_resp.json().get("ok"):
+                    tg_ok = True
+                    tg_detail = "Telegram Bot 连通正常"
+                else:
+                    tg_ok = False
+                    tg_detail = f"Telegram Token 异常 (HTTP {tg_resp.status_code})"
+                    issues.append(tg_detail)
+        except Exception as exc:
+            tg_ok = False
+            tg_detail = f"Telegram 网络不可达 ({type(exc).__name__})"
+            issues.append(tg_detail)
+    checks["telegram"] = {
+        "configured": bool(settings.telegram_bot_token and settings.telegram_chat_id),
+        "ok": tg_ok,
+        "detail": tg_detail,
+    }
+
     # -------- Overall Verdict --------
     unresolved: List[str] = []
     if quote_problems:
@@ -183,6 +211,8 @@ async def run_self_check(
         unresolved.append("USD/JPY 实时汇率拉取失败")
     if cloud_drift:
         unresolved.append(f"云端同步未恢复 ({get_cloud_sync_status(db).get('detail', '')})")
+    if not tg_ok:
+        unresolved.append(tg_detail)
 
     if unresolved:
         status = "degraded"

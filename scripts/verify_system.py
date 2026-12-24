@@ -62,9 +62,12 @@ def main() -> int:
                 failures.append(f"Health self-check HTTP {r_hc.status_code}")
             else:
                 hc = r_hc.json()
-                print(f"  health status={hc.get('status')} | summary={hc.get('summary')}")
+                tg_chk = (hc.get("checks") or {}).get("telegram") or {}
+                print(f"  health status={hc.get('status')} | telegram={tg_chk.get('detail')} | summary={hc.get('summary')}")
                 if hc.get("status") == "degraded":
                     failures.append(f"Health degraded: {hc.get('unresolved')}")
+                if tg_chk.get("configured") and not tg_chk.get("ok"):
+                    failures.append(f"Telegram unreachable: {tg_chk.get('detail')}")
 
             # 3. Verify fresh quotes, sparklines, FX, cloud sync, and portfolio overview
             print("[3/4] Verifying live quotes, sparklines, FX & cloud sync...")

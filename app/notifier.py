@@ -344,7 +344,7 @@ async def send_telegram_message(
             return True, "Telegram 推送成功"
         return False, f"Telegram 错误: {data.get('description', resp.text[:160])}"
     except Exception as exc:
-        return False, f"Telegram 网络异常: {exc}"
+        return False, f"Telegram 网络异常 ({type(exc).__name__}): {exc or '连接超时或代理不可达'}"
 
 
 async def send_wecom_message(
